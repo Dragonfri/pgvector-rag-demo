@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>RAG Demo</title>
+  <title>RAG 데모</title>
   <style>
     :root {
       color-scheme: light;
@@ -141,37 +141,37 @@
   </style>
 </head>
 <body>
-  <h1>RAG Demo</h1>
+  <h1>RAG 데모</h1>
   <main>
     <section>
-      <h2>Upload Document</h2>
+      <h2>문서 업로드</h2>
       <form id="uploadForm">
-        <label for="userUuid">User ID</label>
+        <label for="userUuid">사용자 ID</label>
         <input id="userUuid" name="user_uuid" value="demo-user" required>
 
-        <label for="title">Document Title</label>
+        <label for="title">문서 제목</label>
         <input id="title" name="title" required>
 
-        <label for="file">Document File</label>
+        <label for="file">문서 파일</label>
         <input id="file" name="file" type="file" accept=".txt,.md,text/plain,text/markdown" required>
 
-        <button id="uploadButton" type="submit">Upload</button>
+        <button id="uploadButton" type="submit">업로드</button>
       </form>
 
-      <h2 style="margin-top:20px;">Documents</h2>
+      <h2 style="margin-top:20px;">등록 문서</h2>
       <div id="documents" class="documents"></div>
     </section>
 
     <section>
-      <h2>Chat</h2>
-      <label for="question">Question</label>
-      <textarea id="question" placeholder="Ask a question about the uploaded documents."></textarea>
-      <button id="chatButton" type="button">Send Question</button>
+      <h2>채팅</h2>
+      <label for="question">질문</label>
+      <textarea id="question" placeholder="등록한 문서에 대해 질문하세요."></textarea>
+      <button id="chatButton" type="button">질문 보내기</button>
 
-      <h2 style="margin-top:20px;">Answer</h2>
+      <h2 style="margin-top:20px;">답변</h2>
       <pre id="answer"></pre>
 
-      <h2 style="margin-top:20px;">Source Chunks</h2>
+      <h2 style="margin-top:20px;">검색된 참고 문맥</h2>
       <div id="sources" class="sources"></div>
     </section>
   </main>
@@ -186,44 +186,113 @@
     const sourcesEl = document.querySelector("#sources");
 
     function showError(error) {
+      if (error instanceof Error) {
+        answerEl.textContent = error.message;
+        return;
+      }
       answerEl.textContent = typeof error === "string" ? error : JSON.stringify(error, null, 2);
     }
 
     async function fetchJson(url, options) {
       const response = await fetch(url, options);
-      const body = await response.json();
-      if (!response.ok) {
-        throw body.detail || body;
+      const text = await response.text();
+      let body;
+
+      if (text.length > 0) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          const preview = text.slice(0, 200).replace(/\s+/g, " ").trim();
+          throw new Error(`${response.status} ${response.statusText}: 서버가 JSON 형식이 아닌 응답을 반환했습니다${preview ? ` - ${preview}` : ""}`);
+        }
+      } else {
+        body = {};
       }
+
+      if (!response.ok) {
+        const detail = body && body.detail;
+        if (typeof detail === "string") {
+          throw new Error(detail);
+        }
+        if (detail) {
+          throw new Error(JSON.stringify(detail));
+        }
+        throw new Error(`${response.status} ${response.statusText}`);
+      }
+
       return body;
+    }
+
+    function clearChildren(element) {
+      element.replaceChildren();
+    }
+
+    function createItem() {
+      const item = document.createElement("div");
+      item.className = "item";
+      return item;
+    }
+
+    function appendDocumentRow(doc) {
+      const item = createItem();
+
+      const title = document.createElement("strong");
+      title.textContent = doc.title || "제목 없음";
+      item.appendChild(title);
+
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = `${doc.filename || ""} · 청크=${doc.chunk_count}`;
+      item.appendChild(meta);
+
+      documentsEl.appendChild(item);
+    }
+
+    function appendSourceRow(source) {
+      const item = createItem();
+
+      const title = document.createElement("strong");
+      title.textContent = source.document_title || "제목 없음";
+      item.appendChild(title);
+
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = `청크=${source.chunk_index}, 유사도=${Number(source.similarity).toFixed(3)}`;
+      item.appendChild(meta);
+
+      const content = document.createElement("div");
+      content.textContent = source.content || "";
+      item.appendChild(content);
+
+      sourcesEl.appendChild(item);
     }
 
     async function loadDocuments() {
       const body = await fetchJson(`/rags/documents?user_uuid=${encodeURIComponent(userUuid.value)}`);
-      documentsEl.innerHTML = "";
+      clearChildren(documentsEl);
 
       if (body.documents.length === 0) {
-        documentsEl.innerHTML = "<div class=\"muted\">No documents uploaded yet.</div>";
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.textContent = "등록된 문서가 없습니다.";
+        documentsEl.appendChild(empty);
         return;
       }
 
       for (const doc of body.documents) {
-        const item = document.createElement("div");
-        item.className = "item";
-        item.innerHTML = `<strong>${doc.title}</strong><div class="muted">${doc.filename || ""} | chunks=${doc.chunk_count}</div>`;
-        documentsEl.appendChild(item);
+        appendDocumentRow(doc);
       }
     }
 
     uploadForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       uploadButton.disabled = true;
-      answerEl.textContent = "Uploading document...";
+      answerEl.textContent = "문서를 등록하는 중입니다.";
 
       try {
         const formData = new FormData(uploadForm);
         const body = await fetchJson("/rags/documents", { method: "POST", body: formData });
-        answerEl.textContent = `Upload complete: ${body.document.title}, chunks=${body.document.chunk_count}`;
+        answerEl.textContent = `등록 완료: ${body.document.title}, 청크=${body.document.chunk_count}`;
         await loadDocuments();
       } catch (error) {
         showError(error);
@@ -234,8 +303,8 @@
 
     chatButton.addEventListener("click", async () => {
       chatButton.disabled = true;
-      answerEl.textContent = "Generating answer...";
-      sourcesEl.innerHTML = "";
+      answerEl.textContent = "답변을 생성하는 중입니다.";
+      clearChildren(sourcesEl);
 
       try {
         const body = await fetchJson("/rags/chat", {
@@ -249,10 +318,7 @@
 
         answerEl.textContent = body.chat;
         for (const source of body.sources) {
-          const item = document.createElement("div");
-          item.className = "item";
-          item.innerHTML = `<strong>${source.document_title}</strong><div class="muted">chunk=${source.chunk_index}, similarity=${Number(source.similarity).toFixed(3)}</div><div>${source.content}</div>`;
-          sourcesEl.appendChild(item);
+          appendSourceRow(source);
         }
       } catch (error) {
         showError(error);

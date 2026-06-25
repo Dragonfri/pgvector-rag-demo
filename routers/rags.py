@@ -51,8 +51,8 @@ async def documents(user_uuid: str | None = None):
 
 @router.post("/documents")
 async def create_document(
-    user_uuid: Annotated[str, Form()],
-    title: Annotated[str, Form()],
+    user_uuid: Annotated[str, Form(min_length=1)],
+    title: Annotated[str, Form(min_length=1)],
     file: Annotated[UploadFile, File()],
 ):
     try:

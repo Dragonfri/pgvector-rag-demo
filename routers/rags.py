@@ -1,9 +1,15 @@
 import os
-from fastapi import APIRouter, File, UploadFile, Depends
-from fastapi.responses import JSONResponse
-from datetime import datetime
-from pathlib import Path
-from entity.rag import RagRequest
+from typing import Annotated
+
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+
+import db.rag as rag_db
+from entity.rag import RagChatRequest, RagSearchRequest
+from util.rag_embeddings import create_embedding
+from util.rag_llm import create_chat_completion
+from util.rag_prompt import build_rag_messages
+from util.rag_text import extract_text, split_text
+
 
 router = APIRouter(
     prefix="/rags",
@@ -11,71 +17,87 @@ router = APIRouter(
     responses={404: {"description": "Not found"}},
 )
 
-@router.get("/list")
-async def register_document():
-    # file이 있을 경우 처리
+
+def _get_int_env(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=f"{name}는 정수여야 합니다.") from exc
 
 
-    return {"op": "rag"}
+def _is_psycopg_error(exc: Exception) -> bool:
+    module_name = exc.__class__.__module__
+    return module_name == "psycopg2" or module_name.startswith("psycopg2.")
 
-@router.post("/list")
-async def register_document(data: RagRequest= Depends(), file: UploadFile | None = File(None)):
-    # file이 있을 경우 처리
-    if file:
-        try:
-            # 파일 저장
-            date_string = datetime.now().strftime("%Y%m%d")
 
-            file_location = os.path.join(os.getenv("UPLOAD_FOLDER"), date_string, file.filename)
-            folder_path = Path(os.path.join(os.getenv("UPLOAD_FOLDER"), date_string))
+def _http_error_from_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, RuntimeError):
+        return HTTPException(status_code=500, detail=str(exc))
+    if _is_psycopg_error(exc):
+        return HTTPException(status_code=500, detail=f"RAG DB 오류: {str(exc).strip()}")
+    return HTTPException(status_code=500, detail=str(exc))
 
-            # 폴더가 없으면 생성 (exist_ok=True는 이미 폴더가 있어도 에러를 내지 않는 옵션)
-            folder_path.mkdir(parents=True, exist_ok=True)
 
-            with open(file_location, 'wb+') as file_object:
-                file_object.write(file.file.read())
+@router.get("/documents")
+async def documents(user_uuid: str | None = None):
+    try:
+        return {"documents": rag_db.list_documents(user_uuid)}
+    except Exception as exc:
+        raise _http_error_from_exception(exc) from exc
 
-            # 파일 정보 반환
-            file_size = os.path.getsize(file_location)
-            file_info = {
-                "filename": file.filename,
-                "size": file_size,
-                "content_type": file.content_type,
-            }
-            # 파일 정보 db에 추가..
 
-        except Exception as e:
-            return JSONResponse(content={"message": f"파일 업로드 중 오류 발생: {e}"}, status_code=500)
+@router.post("/documents")
+async def create_document(
+    user_uuid: Annotated[str, Form()],
+    title: Annotated[str, Form()],
+    file: Annotated[UploadFile, File()],
+):
+    try:
+        raw_bytes = await file.read()
+        text = extract_text(file.filename or "", file.content_type, raw_bytes)
+        chunks = split_text(
+            text,
+            chunk_size=_get_int_env("RAG_CHUNK_SIZE", 1000),
+            overlap=_get_int_env("RAG_CHUNK_OVERLAP", 200),
+        )
+        if not chunks:
+            raise ValueError("저장할 청크가 없습니다.")
 
-    return {"op": "rag"}
+        chunk_rows = [{"content": chunk, "embedding": create_embedding(chunk)} for chunk in chunks]
+        document = rag_db.insert_document(
+            user_uuid=user_uuid,
+            title=title,
+            filename=file.filename,
+            content_type=file.content_type,
+            chunks=chunk_rows,
+        )
+        return {"document": document}
+    except Exception as exc:
+        raise _http_error_from_exception(exc) from exc
 
-@router.post("/register")
-async def register_document(data: RagRequest= Depends(), file: UploadFile | None = File(None)):
-    # file이 있을 경우 처리
-    if file:
-        try:
-            # 파일 저장
-            date_string = datetime.now().strftime("%Y%m%d")
 
-            file_location = os.path.join(os.getenv("UPLOAD_FOLDER"), date_string, file.filename)
-            folder_path = Path(os.path.join(os.getenv("UPLOAD_FOLDER"), date_string))
+@router.post("/search")
+async def search(request: RagSearchRequest):
+    try:
+        top_k = request.top_k or _get_int_env("RAG_TOP_K", 5)
+        query_embedding = create_embedding(request.query)
+        chunks = rag_db.search_chunks(request.user_uuid, query_embedding, top_k)
+        return {"chunks": chunks}
+    except Exception as exc:
+        raise _http_error_from_exception(exc) from exc
 
-            # 폴더가 없으면 생성 (exist_ok=True는 이미 폴더가 있어도 에러를 내지 않는 옵션)
-            folder_path.mkdir(parents=True, exist_ok=True)
 
-            with open(file_location, 'wb+') as file_object:
-                file_object.write(file.file.read())
-
-            # 파일 정보 반환
-            file_size = os.path.getsize(file_location)
-            file_info = {
-                "filename": file.filename,
-                "size": file_size,
-                "content_type": file.content_type,
-            }
-            # 파일 정보 db에 추가..
-
-        except Exception as e:
-            return JSONResponse(content={"message": f"파일 업로드 중 오류 발생: {e}"}, status_code=500)
-
-    return {"op": "rag"}
+@router.post("/chat")
+async def rag_chat(request: RagChatRequest):
+    try:
+        top_k = request.top_k or _get_int_env("RAG_TOP_K", 5)
+        query_embedding = create_embedding(request.question)
+        chunks = rag_db.search_chunks(request.user_uuid, query_embedding, top_k)
+        messages = build_rag_messages(request.question, chunks)
+        answer = create_chat_completion(messages)
+        return {"chat": answer, "sources": chunks}
+    except Exception as exc:
+        raise _http_error_from_exception(exc) from exc

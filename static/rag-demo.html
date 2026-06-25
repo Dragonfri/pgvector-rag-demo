@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RAG Demo</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+      background: #f6f7f9;
+      color: #1f2933;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 24px;
+      background: #f6f7f9;
+      color: #1f2933;
+    }
+
+    h1 {
+      max-width: 1080px;
+      margin: 0 auto 18px;
+      font-size: 24px;
+      line-height: 1.3;
+    }
+
+    main {
+      max-width: 1080px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 340px minmax(0, 1fr);
+      gap: 20px;
+      align-items: start;
+    }
+
+    section {
+      background: #ffffff;
+      border: 1px solid #d9dee7;
+      border-radius: 8px;
+      padding: 16px;
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: 16px;
+      line-height: 1.4;
+    }
+
+    label {
+      display: block;
+      margin: 12px 0 6px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    input,
+    textarea,
+    button {
+      width: 100%;
+      font: inherit;
+    }
+
+    input,
+    textarea {
+      border: 1px solid #b8c2d1;
+      border-radius: 6px;
+      padding: 10px;
+      background: #ffffff;
+      color: inherit;
+    }
+
+    textarea {
+      min-height: 110px;
+      resize: vertical;
+    }
+
+    button {
+      margin-top: 12px;
+      border: 0;
+      border-radius: 6px;
+      padding: 10px 12px;
+      background: #215a9d;
+      color: #ffffff;
+      cursor: pointer;
+      font-weight: 700;
+    }
+
+    button:disabled {
+      background: #9aa8ba;
+      cursor: wait;
+    }
+
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #f1f4f8;
+      border: 1px solid #d9dee7;
+      border-radius: 6px;
+      padding: 12px;
+      min-height: 80px;
+    }
+
+    .documents,
+    .sources {
+      display: grid;
+      gap: 8px;
+    }
+
+    .item {
+      border: 1px solid #d9dee7;
+      border-radius: 6px;
+      padding: 10px;
+      background: #fbfcfe;
+      font-size: 13px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    .muted {
+      color: #66788a;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    @media (max-width: 800px) {
+      body {
+        padding: 14px;
+      }
+
+      main {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <h1>RAG Demo</h1>
+  <main>
+    <section>
+      <h2>Upload Document</h2>
+      <form id="uploadForm">
+        <label for="userUuid">User ID</label>
+        <input id="userUuid" name="user_uuid" value="demo-user" required>
+
+        <label for="title">Document Title</label>
+        <input id="title" name="title" required>
+
+        <label for="file">Document File</label>
+        <input id="file" name="file" type="file" accept=".txt,.md,text/plain,text/markdown" required>
+
+        <button id="uploadButton" type="submit">Upload</button>
+      </form>
+
+      <h2 style="margin-top:20px;">Documents</h2>
+      <div id="documents" class="documents"></div>
+    </section>
+
+    <section>
+      <h2>Chat</h2>
+      <label for="question">Question</label>
+      <textarea id="question" placeholder="Ask a question about the uploaded documents."></textarea>
+      <button id="chatButton" type="button">Send Question</button>
+
+      <h2 style="margin-top:20px;">Answer</h2>
+      <pre id="answer"></pre>
+
+      <h2 style="margin-top:20px;">Source Chunks</h2>
+      <div id="sources" class="sources"></div>
+    </section>
+  </main>
+
+  <script>
+    const userUuid = document.querySelector("#userUuid");
+    const uploadForm = document.querySelector("#uploadForm");
+    const uploadButton = document.querySelector("#uploadButton");
+    const chatButton = document.querySelector("#chatButton");
+    const documentsEl = document.querySelector("#documents");
+    const answerEl = document.querySelector("#answer");
+    const sourcesEl = document.querySelector("#sources");
+
+    function showError(error) {
+      answerEl.textContent = typeof error === "string" ? error : JSON.stringify(error, null, 2);
+    }
+
+    async function fetchJson(url, options) {
+      const response = await fetch(url, options);
+      const body = await response.json();
+      if (!response.ok) {
+        throw body.detail || body;
+      }
+      return body;
+    }
+
+    async function loadDocuments() {
+      const body = await fetchJson(`/rags/documents?user_uuid=${encodeURIComponent(userUuid.value)}`);
+      documentsEl.innerHTML = "";
+
+      if (body.documents.length === 0) {
+        documentsEl.innerHTML = "<div class=\"muted\">No documents uploaded yet.</div>";
+        return;
+      }
+
+      for (const doc of body.documents) {
+        const item = document.createElement("div");
+        item.className = "item";
+        item.innerHTML = `<strong>${doc.title}</strong><div class="muted">${doc.filename || ""} | chunks=${doc.chunk_count}</div>`;
+        documentsEl.appendChild(item);
+      }
+    }
+
+    uploadForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      uploadButton.disabled = true;
+      answerEl.textContent = "Uploading document...";
+
+      try {
+        const formData = new FormData(uploadForm);
+        const body = await fetchJson("/rags/documents", { method: "POST", body: formData });
+        answerEl.textContent = `Upload complete: ${body.document.title}, chunks=${body.document.chunk_count}`;
+        await loadDocuments();
+      } catch (error) {
+        showError(error);
+      } finally {
+        uploadButton.disabled = false;
+      }
+    });
+
+    chatButton.addEventListener("click", async () => {
+      chatButton.disabled = true;
+      answerEl.textContent = "Generating answer...";
+      sourcesEl.innerHTML = "";
+
+      try {
+        const body = await fetchJson("/rags/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            user_uuid: userUuid.value,
+            question: document.querySelector("#question").value
+          })
+        });
+
+        answerEl.textContent = body.chat;
+        for (const source of body.sources) {
+          const item = document.createElement("div");
+          item.className = "item";
+          item.innerHTML = `<strong>${source.document_title}</strong><div class="muted">chunk=${source.chunk_index}, similarity=${Number(source.similarity).toFixed(3)}</div><div>${source.content}</div>`;
+          sourcesEl.appendChild(item);
+        }
+      } catch (error) {
+        showError(error);
+      } finally {
+        chatButton.disabled = false;
+      }
+    });
+
+    userUuid.addEventListener("change", () => {
+      loadDocuments().catch(showError);
+    });
+
+    loadDocuments().catch(showError);
+  </script>
+</body>
+</html>

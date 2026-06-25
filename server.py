@@ -1,32 +1,41 @@
-from fastapi import FastAPI
 from contextlib import asynccontextmanager
-from dotenv import load_dotenv
+from pathlib import Path
 import os
+
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from routers import chat
 from routers import chatbots
 from routers import rags
 
-# 서버시작과 종료시 할일 처리
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 환경설정 로딩
     load_dotenv()
     yield
 
-# FastAPI 서버 실행
+
 app = FastAPI(lifespan=lifespan)
 
-# 라우터 등록
 app.include_router(chat.router)
 app.include_router(chatbots.router)
 app.include_router(rags.router)
 
+static_dir = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 
 @app.get("/")
 def read_root():
-    return {"chat_url":  os.getenv("CHAT_BASE_URL")}
+    return {"chat_url": os.getenv("CHAT_BASE_URL")}
+
+
+@app.get("/demo/rag")
+def rag_demo():
+    return FileResponse(static_dir / "rag-demo.html")
 
 
 if __name__ == "__main__":

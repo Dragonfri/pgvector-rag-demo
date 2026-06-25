@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from db.rag import build_search_chunks_query, vector_to_pgvector_literal
+from db.rag import build_search_chunks_query, insert_document, search_chunks, vector_to_pgvector_literal
 
 
 class RagDbTest(unittest.TestCase):
@@ -16,6 +17,22 @@ class RagDbTest(unittest.TestCase):
         self.assertIn("embedding <=> %s::vector", query)
         self.assertIn("ORDER BY c.embedding <=> %s::vector", query)
         self.assertIn("LIMIT %s", query)
+
+    def test_insert_document_rejects_wrong_embedding_dimension_before_db_connection(self):
+        with patch("db.rag.get_rag_db_connection", side_effect=AssertionError("db connection should not be opened")):
+            with self.assertRaises(ValueError):
+                insert_document(
+                    user_uuid="user-1",
+                    title="Test",
+                    filename=None,
+                    content_type=None,
+                    chunks=[{"content": "chunk", "embedding": [0.1, 0.2]}],
+                )
+
+    def test_search_chunks_rejects_wrong_embedding_dimension_before_db_connection(self):
+        with patch("db.rag.get_rag_db_connection", side_effect=AssertionError("db connection should not be opened")):
+            with self.assertRaises(ValueError):
+                search_chunks("user-1", [0.1, 0.2], 3)
 
 
 if __name__ == "__main__":

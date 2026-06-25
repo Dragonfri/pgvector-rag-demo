@@ -2,15 +2,17 @@ import os
 import uuid
 from typing import Any
 
-try:
-    import psycopg2
-except ModuleNotFoundError:  # pragma: no cover - handled in tests without DB deps
-    psycopg2 = None
+
+EMBEDDING_DIMENSION = 1536
 
 
 def get_rag_db_connection():
-    if psycopg2 is None:
-        raise RuntimeError("psycopg2 is required to open the RAG database connection.")
+    try:
+        import psycopg2
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "psycopg2 is required to open the RAG database connection. Install psycopg2 before using db.rag."
+        ) from exc
     return psycopg2.connect(
         user=os.getenv("RAG_DB_USER", "rag_demo"),
         password=os.getenv("RAG_DB_PASSWORD", "rag_demo_password"),
@@ -23,9 +25,19 @@ def get_rag_db_connection():
 
 def vector_to_pgvector_literal(embedding: list[float]) -> str:
     if not embedding:
-        raise ValueError("embedding은 비어 있을 수 없습니다.")
+        raise ValueError("embedding must not be empty.")
     values = ",".join(format(float(value), ".10g") for value in embedding)
     return f"[{values}]"
+
+
+def _validate_embedding_dimension(
+    embedding: list[float],
+    *,
+    expected_dim: int = EMBEDDING_DIMENSION,
+    field_name: str = "embedding",
+) -> None:
+    if len(embedding) != expected_dim:
+        raise ValueError(f"{field_name} must have exactly {expected_dim} values, got {len(embedding)}.")
 
 
 def _rows_to_dicts(cursor, rows) -> list[dict[str, Any]]:
@@ -41,6 +53,8 @@ def insert_document(
     chunks: list[dict],
 ) -> dict:
     document_id = str(uuid.uuid4())
+    for chunk in chunks:
+        _validate_embedding_dimension(chunk["embedding"], field_name="chunk embedding")
     conn = None
     cursor = None
     try:
@@ -152,6 +166,7 @@ def build_search_chunks_query() -> str:
 
 
 def search_chunks(user_uuid: str, query_embedding: list[float], top_k: int) -> list[dict]:
+    _validate_embedding_dimension(query_embedding, field_name="query embedding")
     query_vector = vector_to_pgvector_literal(query_embedding)
     conn = None
     cursor = None

@@ -5,6 +5,11 @@ DEFAULT_RAG_SYSTEM_PROMPT = (
 )
 
 
+def require_retrieved_chunks(chunks: list[dict]) -> None:
+    if not chunks:
+        raise ValueError("질문과 관련된 문서 청크를 찾지 못했습니다.")
+
+
 def build_rag_messages(question: str, chunks: list[dict], system_prompt: str | None = None) -> list[dict[str, str]]:
     if not question.strip():
         raise ValueError("질문이 비어 있습니다.")

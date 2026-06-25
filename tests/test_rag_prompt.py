@@ -1,9 +1,14 @@
 import unittest
 
-from util.rag_prompt import build_rag_messages
+from util.rag_prompt import build_rag_messages, require_retrieved_chunks
 
 
 class RagPromptTest(unittest.TestCase):
+    def test_require_retrieved_chunks_rejects_empty_results(self):
+        with self.assertRaises(ValueError) as ctx:
+            require_retrieved_chunks([])
+        self.assertEqual(str(ctx.exception), "질문과 관련된 문서 청크를 찾지 못했습니다.")
+
     def test_build_rag_messages_includes_context_and_question(self):
         chunks = [
             {

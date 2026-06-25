@@ -7,7 +7,7 @@ import db.rag as rag_db
 from entity.rag import RagChatRequest, RagSearchRequest
 from util.rag_embeddings import create_embedding
 from util.rag_llm import create_chat_completion
-from util.rag_prompt import build_rag_messages
+from util.rag_prompt import build_rag_messages, require_retrieved_chunks
 from util.rag_text import extract_text, split_text
 
 
@@ -96,6 +96,7 @@ async def rag_chat(request: RagChatRequest):
         top_k = request.top_k or _get_int_env("RAG_TOP_K", 5)
         query_embedding = create_embedding(request.question)
         chunks = rag_db.search_chunks(request.user_uuid, query_embedding, top_k)
+        require_retrieved_chunks(chunks)
         messages = build_rag_messages(request.question, chunks)
         answer = create_chat_completion(messages)
         return {"chat": answer, "sources": chunks}

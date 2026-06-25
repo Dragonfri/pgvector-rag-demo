@@ -8,7 +8,9 @@ SUPPORTED_CONTENT_TYPES = {"text/plain", "text/markdown", "text/x-markdown"}
 def extract_text(filename: str, content_type: str | None, raw_bytes: bytes) -> str:
     suffix = Path(filename or "").suffix.lower()
     normalized_content_type = (content_type or "").split(";")[0].strip().lower()
-    if suffix not in SUPPORTED_SUFFIXES and normalized_content_type not in SUPPORTED_CONTENT_TYPES:
+    if suffix not in SUPPORTED_SUFFIXES:
+        raise ValueError("지원하지 않는 파일 형식입니다. 첫 데모에서는 .txt, .md 파일만 지원합니다.")
+    if normalized_content_type and normalized_content_type not in SUPPORTED_CONTENT_TYPES:
         raise ValueError("지원하지 않는 파일 형식입니다. 첫 데모에서는 .txt, .md 파일만 지원합니다.")
 
     try:

@@ -1,0 +1,25 @@
+import unittest
+
+from util.rag_prompt import build_rag_messages
+
+
+class RagPromptTest(unittest.TestCase):
+    def test_build_rag_messages_includes_context_and_question(self):
+        chunks = [
+            {
+                "document_title": "운영 문서",
+                "chunk_index": 0,
+                "content": "서비스 점검 시간은 매주 수요일 02시입니다.",
+                "similarity": 0.91,
+            }
+        ]
+        messages = build_rag_messages("점검 시간이 언제야?", chunks)
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[1]["role"], "user")
+        self.assertIn("검색된 참고 문맥", messages[1]["content"])
+        self.assertIn("서비스 점검 시간", messages[1]["content"])
+        self.assertIn("점검 시간이 언제야?", messages[1]["content"])
+
+
+if __name__ == "__main__":
+    unittest.main()

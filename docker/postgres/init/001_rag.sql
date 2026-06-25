@@ -1,0 +1,30 @@
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS rag_documents (
+    id uuid PRIMARY KEY,
+    user_uuid text NOT NULL,
+    title text NOT NULL,
+    filename text,
+    content_type text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS rag_chunks (
+    id uuid PRIMARY KEY,
+    document_id uuid NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE,
+    chunk_index integer NOT NULL,
+    content text NOT NULL,
+    embedding vector(1536) NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_rag_documents_user_uuid_created_at
+    ON rag_documents (user_uuid, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_document_id_chunk_index
+    ON rag_chunks (document_id, chunk_index);
+
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding_cosine
+    ON rag_chunks
+    USING ivfflat (embedding vector_cosine_ops)
+    WITH (lists = 100);

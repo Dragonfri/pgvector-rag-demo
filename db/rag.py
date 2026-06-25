@@ -1,0 +1,167 @@
+import os
+import uuid
+from typing import Any
+
+try:
+    import psycopg2
+except ModuleNotFoundError:  # pragma: no cover - handled in tests without DB deps
+    psycopg2 = None
+
+
+def get_rag_db_connection():
+    if psycopg2 is None:
+        raise RuntimeError("psycopg2 is required to open the RAG database connection.")
+    return psycopg2.connect(
+        user=os.getenv("RAG_DB_USER", "rag_demo"),
+        password=os.getenv("RAG_DB_PASSWORD", "rag_demo_password"),
+        host=os.getenv("RAG_DB_HOST", "127.0.0.1"),
+        port=os.getenv("RAG_DB_PORT", "5432"),
+        database=os.getenv("RAG_DB_NAME", "rag_demo"),
+        connect_timeout=5,
+    )
+
+
+def vector_to_pgvector_literal(embedding: list[float]) -> str:
+    if not embedding:
+        raise ValueError("embedding은 비어 있을 수 없습니다.")
+    values = ",".join(format(float(value), ".10g") for value in embedding)
+    return f"[{values}]"
+
+
+def _rows_to_dicts(cursor, rows) -> list[dict[str, Any]]:
+    columns = [desc[0] for desc in cursor.description]
+    return [dict(zip(columns, row)) for row in rows]
+
+
+def insert_document(
+    user_uuid: str,
+    title: str,
+    filename: str | None,
+    content_type: str | None,
+    chunks: list[dict],
+) -> dict:
+    document_id = str(uuid.uuid4())
+    conn = None
+    cursor = None
+    try:
+        conn = get_rag_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO rag_documents (id, user_uuid, title, filename, content_type)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (document_id, user_uuid, title, filename, content_type),
+        )
+        for index, chunk in enumerate(chunks):
+            cursor.execute(
+                """
+                INSERT INTO rag_chunks (id, document_id, chunk_index, content, embedding)
+                VALUES (%s, %s, %s, %s, %s::vector)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    document_id,
+                    index,
+                    chunk["content"],
+                    vector_to_pgvector_literal(chunk["embedding"]),
+                ),
+            )
+        conn.commit()
+        return {
+            "document_id": document_id,
+            "user_uuid": user_uuid,
+            "title": title,
+            "filename": filename,
+            "content_type": content_type,
+            "chunk_count": len(chunks),
+        }
+    except Exception:
+        if conn is not None:
+            conn.rollback()
+        raise
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+def list_documents(user_uuid: str | None = None) -> list[dict]:
+    conn = None
+    cursor = None
+    try:
+        conn = get_rag_db_connection()
+        cursor = conn.cursor()
+        if user_uuid:
+            cursor.execute(
+                """
+                SELECT d.id::text AS document_id,
+                       d.user_uuid,
+                       d.title,
+                       d.filename,
+                       d.content_type,
+                       d.created_at,
+                       COUNT(c.id)::int AS chunk_count
+                FROM rag_documents d
+                LEFT JOIN rag_chunks c ON c.document_id = d.id
+                WHERE d.user_uuid = %s
+                GROUP BY d.id
+                ORDER BY d.created_at DESC
+                """,
+                (user_uuid,),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT d.id::text AS document_id,
+                       d.user_uuid,
+                       d.title,
+                       d.filename,
+                       d.content_type,
+                       d.created_at,
+                       COUNT(c.id)::int AS chunk_count
+                FROM rag_documents d
+                LEFT JOIN rag_chunks c ON c.document_id = d.id
+                GROUP BY d.id
+                ORDER BY d.created_at DESC
+                """
+            )
+        return _rows_to_dicts(cursor, cursor.fetchall())
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+def build_search_chunks_query() -> str:
+    return """
+        SELECT c.id::text AS chunk_id,
+               d.id::text AS document_id,
+               d.title AS document_title,
+               c.chunk_index,
+               c.content,
+               1 - (c.embedding <=> %s::vector) AS similarity
+        FROM rag_chunks c
+        JOIN rag_documents d ON d.id = c.document_id
+        WHERE d.user_uuid = %s
+        ORDER BY c.embedding <=> %s::vector
+        LIMIT %s
+    """
+
+
+def search_chunks(user_uuid: str, query_embedding: list[float], top_k: int) -> list[dict]:
+    query_vector = vector_to_pgvector_literal(query_embedding)
+    conn = None
+    cursor = None
+    try:
+        conn = get_rag_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(build_search_chunks_query(), (query_vector, user_uuid, query_vector, top_k))
+        return _rows_to_dicts(cursor, cursor.fetchall())
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()

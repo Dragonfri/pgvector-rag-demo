@@ -1,0 +1,161 @@
+from io import BytesIO
+import unittest
+
+from util.rag_pdf import (
+    PdfElement,
+    extract_pdf,
+    extract_pdf_as_markdown,
+    normalize_pdf_text,
+    render_pdf_markdown,
+)
+
+
+class RagPdfTest(unittest.TestCase):
+    def test_extract_pdf_returns_embedded_image_asset_and_markdown_reference(self):
+        import fitz
+        from PIL import Image
+
+        image_buffer = BytesIO()
+        Image.new("RGB", (32, 24), color=(220, 30, 30)).save(image_buffer, format="PNG")
+
+        document = fitz.open()
+        page = document.new_page()
+        page.insert_text((72, 72), "Figure test")
+        page.insert_image(fitz.Rect(72, 100, 200, 196), stream=image_buffer.getvalue())
+        raw_bytes = document.tobytes()
+        document.close()
+
+        conversion = extract_pdf(
+            "paper.pdf",
+            raw_bytes,
+            asset_url_prefix="/rags/documents/document-1/assets",
+        )
+
+        self.assertEqual(len(conversion.assets), 1)
+        asset = conversion.assets[0]
+        self.assertEqual(asset.filename, "page-0001-image-001.png")
+        self.assertEqual(asset.content_type, "image/png")
+        self.assertEqual(asset.page, 1)
+        self.assertEqual(asset.image_index, 1)
+        self.assertEqual((asset.width, asset.height), (32, 24))
+        self.assertTrue(asset.content.startswith(b"\x89PNG"))
+        self.assertIn(
+            "<!-- source_type=figure; page=1; section=unknown; image_index=1 -->",
+            conversion.markdown,
+        )
+        self.assertIn(
+            "![Figure 1 on page 1](/rags/documents/document-1/assets/page-0001-image-001.png)",
+            conversion.markdown,
+        )
+        self.assertIn("OCR 및 Vision 설명은 아직 생성되지 않았습니다.", conversion.markdown)
+
+    def test_normalize_pdf_text_merges_wrapped_body_lines(self):
+        text = (
+            "This paper proposes a lightweight and\n"
+            "interpretable edge intelligence framework\n"
+            "for medical IoT environments."
+        )
+
+        self.assertEqual(
+            normalize_pdf_text(text),
+            (
+                "This paper proposes a lightweight and interpretable edge "
+                "intelligence framework for medical IoT environments."
+            ),
+        )
+
+    def test_normalize_pdf_text_preserves_paragraph_and_section_boundaries(self):
+        text = (
+            "Abstract\n"
+            "This paper proposes a lightweight framework.\n"
+            "The framework runs at the edge.\n\n"
+            "1. Introduction\n"
+            "This section explains the background.\n\n"
+            "1.1 Motivation\n"
+            "This section explains the motivation."
+        )
+
+        self.assertEqual(
+            normalize_pdf_text(text),
+            (
+                "Abstract\n"
+                "This paper proposes a lightweight framework.\n"
+                "The framework runs at the edge.\n\n"
+                "1. Introduction\n"
+                "This section explains the background.\n\n"
+                "1.1 Motivation\n"
+                "This section explains the motivation."
+            ),
+        )
+
+    def test_normalize_pdf_text_preserves_markdown_structures(self):
+        text = (
+            "Key points:\n"
+            "- lightweight model\n"
+            "- interpretable output\n\n"
+            "| Model | Accuracy |\n"
+            "| --- | --- |\n"
+            "| Base | 91.0 |\n\n"
+            "$$\n"
+            "E = mc^2\n"
+            "$$"
+        )
+
+        self.assertEqual(normalize_pdf_text(text), text)
+
+    def test_normalize_pdf_text_joins_hyphenated_word(self):
+        self.assertEqual(
+            normalize_pdf_text("The model is inter-\npretable and lightweight."),
+            "The model is interpretable and lightweight.",
+        )
+
+    def test_render_pdf_markdown_keeps_source_metadata_and_tables(self):
+        markdown = render_pdf_markdown(
+            "paper.pdf",
+            [
+                PdfElement(page=1, source_type="text", content="Abstract\nThis paper proposes RAG."),
+                PdfElement(
+                    page=2,
+                    source_type="table",
+                    content="| Model | Accuracy |\n| --- | --- |\n| Base | 91.0 |",
+                    caption="Table 1 on page 2",
+                ),
+                PdfElement(
+                    page=3,
+                    source_type="figure",
+                    content="이미지 1개가 감지되었습니다. OCR 또는 Vision 기반 이미지 설명은 후속 확장 단계에서 처리합니다.",
+                ),
+            ],
+        )
+
+        self.assertIn("# paper.pdf", markdown)
+        self.assertIn("<!-- source_type=text; page=1; section=unknown -->", markdown)
+        self.assertIn("## Page 2 - table", markdown)
+        self.assertIn("Caption: Table 1 on page 2", markdown)
+        self.assertIn("| Model | Accuracy |", markdown)
+        self.assertIn("Vision 기반 이미지 설명은 후속 확장 단계", markdown)
+
+    def test_extract_pdf_as_markdown_rejects_non_pdf_bytes(self):
+        with self.assertRaises(ValueError) as ctx:
+            extract_pdf_as_markdown("sample.pdf", b"not a pdf")
+
+        self.assertIn("PDF 파일 형식", str(ctx.exception))
+
+    def test_extract_pdf_as_markdown_extracts_simple_pdf_text(self):
+        import fitz
+
+        document = fitz.open()
+        page = document.new_page()
+        page.insert_text((72, 72), "RAG paper abstract")
+        raw_bytes = document.tobytes()
+        document.close()
+
+        markdown = extract_pdf_as_markdown("paper.pdf", raw_bytes)
+
+        self.assertIn("# paper.pdf", markdown)
+        self.assertIn("## Page 1 - text", markdown)
+        self.assertIn("RAG paper abstract", markdown)
+
+
+if __name__ == "__main__":
+    unittest.main()

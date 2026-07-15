@@ -113,6 +113,11 @@
       gap: 8px;
     }
 
+    .preview {
+      max-height: 420px;
+      overflow: auto;
+    }
+
     .item {
       border: 1px solid #d9dee7;
       border-radius: 6px;
@@ -153,13 +158,16 @@
         <input id="title" name="title" required>
 
         <label for="file">문서 파일</label>
-        <input id="file" name="file" type="file" accept=".txt,.md,text/plain,text/markdown" required>
+        <input id="file" name="file" type="file" accept=".txt,.md,.pdf,text/plain,text/markdown,application/pdf" required>
 
         <button id="uploadButton" type="submit">업로드</button>
       </form>
 
       <h2 style="margin-top:20px;">등록 문서</h2>
       <div id="documents" class="documents"></div>
+
+      <h2 style="margin-top:20px;">변환 Markdown</h2>
+      <pre id="markdownPreview" class="preview">문서를 선택하면 변환 결과가 표시됩니다.</pre>
     </section>
 
     <section>
@@ -184,6 +192,7 @@
     const documentsEl = document.querySelector("#documents");
     const answerEl = document.querySelector("#answer");
     const sourcesEl = document.querySelector("#sources");
+    const markdownPreviewEl = document.querySelector("#markdownPreview");
 
     function showError(error) {
       if (error instanceof Error) {
@@ -245,6 +254,14 @@
       meta.textContent = `${doc.filename || ""} · 청크=${doc.chunk_count}`;
       item.appendChild(meta);
 
+      const previewButton = document.createElement("button");
+      previewButton.type = "button";
+      previewButton.textContent = "변환 Markdown 보기";
+      previewButton.addEventListener("click", () => {
+        loadDocumentPreview(doc.document_id).catch(showError);
+      });
+      item.appendChild(previewButton);
+
       documentsEl.appendChild(item);
     }
 
@@ -282,6 +299,12 @@
       for (const doc of body.documents) {
         appendDocumentRow(doc);
       }
+    }
+
+    async function loadDocumentPreview(documentId) {
+      markdownPreviewEl.textContent = "변환 결과를 불러오는 중입니다.";
+      const body = await fetchJson(`/rags/documents/${encodeURIComponent(documentId)}/preview?user_uuid=${encodeURIComponent(userUuid.value)}`);
+      markdownPreviewEl.textContent = body.document.converted_markdown || "저장된 변환 Markdown이 없습니다. 이 기능 추가 전에 업로드된 문서는 다시 업로드해야 합니다.";
     }
 
     uploadForm.addEventListener("submit", async (event) => {

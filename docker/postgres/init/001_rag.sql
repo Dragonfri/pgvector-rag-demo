@@ -6,8 +6,12 @@ CREATE TABLE IF NOT EXISTS rag_documents (
     title text NOT NULL,
     filename text,
     content_type text,
+    converted_markdown text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE rag_documents
+    ADD COLUMN IF NOT EXISTS converted_markdown text;
 
 CREATE TABLE IF NOT EXISTS rag_chunks (
     id uuid PRIMARY KEY,

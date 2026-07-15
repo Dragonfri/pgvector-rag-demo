@@ -50,9 +50,11 @@ def insert_document(
     title: str,
     filename: str | None,
     content_type: str | None,
+    converted_markdown: str,
     chunks: list[dict],
+    document_id: str | None = None,
 ) -> dict:
-    document_id = str(uuid.uuid4())
+    document_id = document_id or str(uuid.uuid4())
     for chunk in chunks:
         _validate_embedding_dimension(chunk["embedding"], field_name="chunk embedding")
     conn = None
@@ -62,10 +64,10 @@ def insert_document(
         cursor = conn.cursor()
         cursor.execute(
             """
-            INSERT INTO rag_documents (id, user_uuid, title, filename, content_type)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO rag_documents (id, user_uuid, title, filename, content_type, converted_markdown)
+            VALUES (%s, %s, %s, %s, %s, %s)
             """,
-            (document_id, user_uuid, title, filename, content_type),
+            (document_id, user_uuid, title, filename, content_type, converted_markdown),
         )
         for index, chunk in enumerate(chunks):
             cursor.execute(
@@ -142,6 +144,42 @@ def list_documents(user_uuid: str | None = None) -> list[dict]:
                 """
             )
         return _rows_to_dicts(cursor, cursor.fetchall())
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+def build_document_preview_query() -> str:
+    return """
+        SELECT d.id::text AS document_id,
+               d.user_uuid,
+               d.title,
+               d.filename,
+               d.content_type,
+               d.created_at,
+               d.converted_markdown,
+               COUNT(c.id)::int AS chunk_count
+        FROM rag_documents d
+        LEFT JOIN rag_chunks c ON c.document_id = d.id
+        WHERE d.id = %s
+          AND d.user_uuid = %s
+        GROUP BY d.id
+    """
+
+
+def get_document_preview(user_uuid: str, document_id: str) -> dict | None:
+    conn = None
+    cursor = None
+    try:
+        conn = get_rag_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(build_document_preview_query(), (document_id, user_uuid))
+        rows = cursor.fetchall()
+        if not rows:
+            return None
+        return _rows_to_dicts(cursor, rows)[0]
     finally:
         if cursor is not None:
             cursor.close()

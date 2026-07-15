@@ -1,10 +1,60 @@
 import unittest
 from unittest.mock import patch
 
-from db.rag import build_search_chunks_query, insert_document, search_chunks, vector_to_pgvector_literal
+from db.rag import (
+    build_document_preview_query,
+    build_search_chunks_query,
+    insert_document,
+    search_chunks,
+    vector_to_pgvector_literal,
+)
 
 
 class RagDbTest(unittest.TestCase):
+    def test_insert_document_uses_provided_document_id(self):
+        document_id = "12345678-1234-5678-1234-567812345678"
+
+        class FakeCursor:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, query, params):
+                self.calls.append((query, params))
+
+            def close(self):
+                pass
+
+        class FakeConnection:
+            def __init__(self):
+                self.cursor_instance = FakeCursor()
+
+            def cursor(self):
+                return self.cursor_instance
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        connection = FakeConnection()
+        with patch("db.rag.get_rag_db_connection", return_value=connection):
+            result = insert_document(
+                user_uuid="user-1",
+                title="Test",
+                filename="paper.pdf",
+                content_type="application/pdf",
+                converted_markdown="# paper.pdf",
+                chunks=[{"content": "chunk", "embedding": [0.0] * 1536}],
+                document_id=document_id,
+            )
+
+        self.assertEqual(result["document_id"], document_id)
+        self.assertEqual(connection.cursor_instance.calls[0][1][0], document_id)
+
     def test_vector_to_pgvector_literal(self):
         self.assertEqual(vector_to_pgvector_literal([0.1, -2.0, 3.25]), "[0.1,-2,3.25]")
 
@@ -18,6 +68,12 @@ class RagDbTest(unittest.TestCase):
         self.assertIn("ORDER BY c.embedding <=> %s::vector", query)
         self.assertIn("LIMIT %s", query)
 
+    def test_build_document_preview_query_returns_converted_markdown(self):
+        query = build_document_preview_query()
+        self.assertIn("converted_markdown", query)
+        self.assertIn("WHERE d.id = %s", query)
+        self.assertIn("AND d.user_uuid = %s", query)
+
     def test_insert_document_rejects_wrong_embedding_dimension_before_db_connection(self):
         with patch("db.rag.get_rag_db_connection", side_effect=AssertionError("db connection should not be opened")):
             with self.assertRaises(ValueError):
@@ -26,6 +82,7 @@ class RagDbTest(unittest.TestCase):
                     title="Test",
                     filename=None,
                     content_type=None,
+                    converted_markdown="chunk",
                     chunks=[{"content": "chunk", "embedding": [0.1, 0.2]}],
                 )
 

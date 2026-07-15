@@ -3,6 +3,7 @@ DEFAULT_RAG_SYSTEM_PROMPT = (
     "참고 문맥에 없는 내용은 추측하지 말고, 문맥에서 확인할 수 없다고 말한다. "
     "답변은 한국어로 간결하게 작성한다."
 )
+DEFAULT_RAG_CONTEXT_MAX_CHARS = 3000
 
 
 def require_retrieved_chunks(chunks: list[dict]) -> None:
@@ -10,7 +11,22 @@ def require_retrieved_chunks(chunks: list[dict]) -> None:
         raise ValueError("질문과 관련된 문서 청크를 찾지 못했습니다.")
 
 
-def build_rag_messages(question: str, chunks: list[dict], system_prompt: str | None = None) -> list[dict[str, str]]:
+def _clip_text(text: str, max_chars: int | None) -> str:
+    if max_chars is None or len(text) <= max_chars:
+        return text
+    if max_chars <= 0:
+        return ""
+    if max_chars <= 3:
+        return text[:max_chars]
+    return f"{text[: max_chars - 3].rstrip()}..."
+
+
+def build_rag_messages(
+    question: str,
+    chunks: list[dict],
+    system_prompt: str | None = None,
+    max_context_chars: int | None = DEFAULT_RAG_CONTEXT_MAX_CHARS,
+) -> list[dict[str, str]]:
     if not question.strip():
         raise ValueError("질문이 비어 있습니다.")
 
@@ -25,6 +41,7 @@ def build_rag_messages(question: str, chunks: list[dict], system_prompt: str | N
         )
 
     context_text = "\n\n".join(context_blocks) if context_blocks else "검색된 참고 문맥이 없습니다."
+    context_text = _clip_text(context_text, max_context_chars)
     user_content = (
         "검색된 참고 문맥:\n"
         f"{context_text}\n\n"

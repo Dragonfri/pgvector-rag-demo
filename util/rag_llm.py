@@ -1,6 +1,32 @@
 import os
 from typing import Any
 
+try:
+    from openai import OpenAI
+except ModuleNotFoundError:
+    OpenAI = None
+
+
+def _is_openai_base_url(base_url: str) -> bool:
+    return "api.openai.com" in base_url.lower()
+
+
+def build_llm_client() -> Any:
+    base_url = os.getenv("CHAT_BASE_URL", "").strip()
+    if not base_url:
+        raise RuntimeError("CHAT_BASE_URL이 설정되어 있지 않습니다.")
+    if OpenAI is None:
+        raise RuntimeError("openai 패키지가 설치되어 있지 않습니다.")
+
+    if _is_openai_base_url(base_url):
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("OpenAI LLM을 사용하려면 OPENAI_API_KEY가 설정되어 있어야 합니다.")
+    else:
+        api_key = "vllm"
+
+    return OpenAI(api_key=api_key, base_url=base_url)
+
 
 def create_chat_completion(messages: list[dict[str, str]], client: Any | None = None) -> str:
     base_url = os.getenv("CHAT_BASE_URL", "").strip()
@@ -12,16 +38,18 @@ def create_chat_completion(messages: list[dict[str, str]], client: Any | None = 
 
     llm_client = client
     if llm_client is None:
-        try:
-            from openai import OpenAI
-        except ModuleNotFoundError as exc:
-            raise RuntimeError("openai 패키지가 설치되어 있지 않습니다.") from exc
-        llm_client = OpenAI(api_key="vllm", base_url=base_url)
+        llm_client = build_llm_client()
 
-    response = llm_client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        max_tokens=int(os.getenv("CHAT_MAX_TOKENS", "2048")),
-        temperature=float(os.getenv("CHAT_TEMPERATURE", "0.2")),
-    )
+    completion_kwargs = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": float(os.getenv("CHAT_TEMPERATURE", "0.2")),
+    }
+    max_tokens = int(os.getenv("CHAT_MAX_TOKENS", "768"))
+    if _is_openai_base_url(base_url):
+        completion_kwargs["max_completion_tokens"] = max_tokens
+    else:
+        completion_kwargs["max_tokens"] = max_tokens
+
+    response = llm_client.chat.completions.create(**completion_kwargs)
     return (response.choices[0].message.content or "").strip()

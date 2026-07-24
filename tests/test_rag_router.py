@@ -9,8 +9,8 @@ from fastapi import HTTPException, UploadFile
 from starlette.datastructures import Headers
 
 from routers import rags
+from util.rag_ingestion import EnrichedDocument, ProcessingSummary
 from util.rag_pdf import PdfAsset
-from util.rag_text import ExtractedDocument
 
 
 def _run_blocking_call_inline(function, *args, **kwargs):
@@ -87,7 +87,12 @@ class RagRouterTest(unittest.TestCase):
             width=32,
             height=24,
         )
-        extracted = ExtractedDocument(text="# paper.pdf\n\nPDF 본문", assets=(asset,))
+        processing = ProcessingSummary(ocr_candidates=1, ocr_succeeded=1)
+        enriched = EnrichedDocument(
+            text="# paper.pdf\n\nOCR 본문",
+            assets=(asset,),
+            processing=processing,
+        )
         upload = UploadFile(
             file=BytesIO(b"%PDF-1.7"),
             filename="paper.pdf",
@@ -110,7 +115,11 @@ class RagRouterTest(unittest.TestCase):
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
             patch("routers.rags.uuid.uuid4", return_value=uuid.UUID(document_id)),
-            patch("routers.rags.extract_document", return_value=extracted) as extractor,
+            patch(
+                "routers.rags.extract_and_enrich_document",
+                return_value=enriched,
+                create=True,
+            ) as extractor,
             patch("routers.rags.split_text", return_value=["chunk"]),
             patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
             patch("routers.rags.save_document_assets") as save_assets,
@@ -126,14 +135,32 @@ class RagRouterTest(unittest.TestCase):
         )
         threadpool.assert_awaited_once()
         self.assertEqual(threadpool.await_args.args[0].__name__, "_create_document")
-        save_assets.assert_called_once_with(document_id, extracted.assets)
+        save_assets.assert_called_once_with(document_id, enriched.assets)
         self.assertEqual(insert_document.call_args.kwargs["document_id"], document_id)
-        self.assertEqual(insert_document.call_args.kwargs["converted_markdown"], extracted.text)
-        self.assertEqual(response, {"document": db_result})
+        self.assertEqual(insert_document.call_args.kwargs["converted_markdown"], enriched.text)
+        self.assertEqual(response["document"], db_result)
+        self.assertEqual(
+            response["processing"],
+            {
+                "ocr_candidates": 1,
+                "ocr_succeeded": 1,
+                "vision_candidates": 0,
+                "vision_succeeded": 0,
+                "skipped_small_images": 0,
+                "skipped_duplicate_images": 0,
+                "skipped_by_limit": 0,
+                "warning_count": 0,
+                "warnings": [],
+            },
+        )
 
     def test_create_document_deletes_assets_when_database_insert_fails(self):
         document_id = "12345678-1234-5678-1234-567812345678"
-        extracted = ExtractedDocument(text="# paper.pdf\n\nPDF 본문", assets=())
+        enriched = EnrichedDocument(
+            text="# paper.pdf\n\nPDF 본문",
+            assets=(),
+            processing=ProcessingSummary(),
+        )
         upload = UploadFile(
             file=BytesIO(b"%PDF-1.7"),
             filename="paper.pdf",
@@ -148,7 +175,11 @@ class RagRouterTest(unittest.TestCase):
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
             patch("routers.rags.uuid.uuid4", return_value=uuid.UUID(document_id)),
-            patch("routers.rags.extract_document", return_value=extracted),
+            patch(
+                "routers.rags.extract_and_enrich_document",
+                return_value=enriched,
+                create=True,
+            ),
             patch("routers.rags.split_text", return_value=["chunk"]),
             patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
             patch("routers.rags.save_document_assets"),

@@ -14,9 +14,10 @@ from util.rag_assets import (
     save_document_assets,
 )
 from util.rag_embeddings import create_embedding
+from util.rag_ingestion import extract_and_enrich_document
 from util.rag_llm import create_chat_completion
 from util.rag_prompt import build_rag_messages, require_retrieved_chunks
-from util.rag_text import extract_document, split_text
+from util.rag_text import split_text
 
 
 router = APIRouter(
@@ -70,32 +71,33 @@ def _create_document(
     document_id: str,
     chunk_size: int,
     overlap: int,
-) -> dict:
-    extracted = extract_document(
+) -> tuple[dict, dict[str, object]]:
+    enriched = extract_and_enrich_document(
         filename or "",
         content_type,
         raw_bytes,
         asset_url_prefix=f"/rags/documents/{document_id}/assets",
     )
-    chunks = split_text(extracted.text, chunk_size=chunk_size, overlap=overlap)
+    chunks = split_text(enriched.text, chunk_size=chunk_size, overlap=overlap)
     if not chunks:
         raise ValueError("저장할 청크가 없습니다.")
 
     chunk_rows = [{"content": chunk, "embedding": create_embedding(chunk)} for chunk in chunks]
-    save_document_assets(document_id, extracted.assets)
+    save_document_assets(document_id, enriched.assets)
     try:
-        return rag_db.insert_document(
+        document = rag_db.insert_document(
             user_uuid=user_uuid,
             title=title,
             filename=filename,
             content_type=content_type,
-            converted_markdown=extracted.text,
+            converted_markdown=enriched.text,
             chunks=chunk_rows,
             document_id=document_id,
         )
     except Exception:
         delete_document_assets(document_id)
         raise
+    return document, enriched.processing.to_dict()
 
 
 def _search(user_uuid: str, query: str, top_k: int) -> list[dict]:
@@ -159,7 +161,7 @@ async def create_document(
     try:
         document_id = str(uuid.uuid4())
         raw_bytes = await file.read()
-        document = await run_in_threadpool(
+        document, processing = await run_in_threadpool(
             _create_document,
             user_uuid,
             title,
@@ -170,7 +172,7 @@ async def create_document(
             _get_int_env("RAG_CHUNK_SIZE", 1000),
             _get_int_env("RAG_CHUNK_OVERLAP", 200),
         )
-        return {"document": document}
+        return {"document": document, "processing": processing}
     except Exception as exc:
         raise _http_error_from_exception(exc) from exc
 

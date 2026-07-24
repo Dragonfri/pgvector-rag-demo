@@ -37,8 +37,8 @@ class RagLlmTest(unittest.TestCase):
         with patch.dict(
             os.environ,
             {
-                "CHAT_BASE_URL": "http://llm.local/v1",
-                "CHAT_MODEL_NAME": "demo-model",
+                "LLM_BASE_URL": "http://llm.local/v1",
+                "LLM_MODEL_NAME": "demo-model",
             },
             clear=True,
         ):
@@ -53,9 +53,9 @@ class RagLlmTest(unittest.TestCase):
         with patch.dict(
             os.environ,
             {
-                "CHAT_BASE_URL": "http://llm.local/v1",
-                "CHAT_MODEL_NAME": "demo-model",
-                "CHAT_MAX_TOKENS": "256",
+                "LLM_BASE_URL": "http://llm.local/v1",
+                "LLM_MODEL_NAME": "demo-model",
+                "LLM_MAX_TOKENS": "256",
             },
             clear=True,
         ):
@@ -69,9 +69,9 @@ class RagLlmTest(unittest.TestCase):
         with patch.dict(
             os.environ,
             {
-                "CHAT_BASE_URL": "https://api.openai.com/v1",
-                "CHAT_MODEL_NAME": "gpt-5.4-mini",
-                "CHAT_MAX_TOKENS": "256",
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-5.4-mini",
+                "LLM_MAX_TOKENS": "256",
                 "OPENAI_API_KEY": "test-openai-key",
             },
             clear=True,
@@ -81,12 +81,13 @@ class RagLlmTest(unittest.TestCase):
         self.assertNotIn("max_tokens", client.chat.completions.kwargs)
         self.assertEqual(client.chat.completions.kwargs["max_completion_tokens"], 256)
 
-    def test_build_llm_client_uses_openai_api_key_for_openai_base_url(self):
+    def test_build_llm_client_prefers_llm_api_key(self):
         with patch.dict(
             os.environ,
             {
-                "CHAT_BASE_URL": "https://api.openai.com/v1",
-                "OPENAI_API_KEY": "test-openai-key",
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_API_KEY": "dedicated-llm-key",
+                "OPENAI_API_KEY": "embedding-key",
             },
             clear=True,
         ):
@@ -94,25 +95,42 @@ class RagLlmTest(unittest.TestCase):
                 rag_llm.build_llm_client()
 
         openai_class.assert_called_once_with(
-            api_key="test-openai-key",
+            api_key="dedicated-llm-key",
+            base_url="https://api.openai.com/v1",
+        )
+
+    def test_build_llm_client_falls_back_to_openai_api_key(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "OPENAI_API_KEY": "embedding-key",
+            },
+            clear=True,
+        ):
+            with patch.object(rag_llm, "OpenAI") as openai_class:
+                rag_llm.build_llm_client()
+
+        openai_class.assert_called_once_with(
+            api_key="embedding-key",
             base_url="https://api.openai.com/v1",
         )
 
     def test_build_llm_client_requires_openai_api_key_for_openai_base_url(self):
         with patch.dict(
             os.environ,
-            {"CHAT_BASE_URL": "https://api.openai.com/v1"},
+            {"LLM_BASE_URL": "https://api.openai.com/v1"},
             clear=True,
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 rag_llm.build_llm_client()
 
-        self.assertIn("OPENAI_API_KEY", str(ctx.exception))
+        self.assertIn("LLM_API_KEY", str(ctx.exception))
 
     def test_build_llm_client_uses_vllm_key_for_custom_base_url(self):
         with patch.dict(
             os.environ,
-            {"CHAT_BASE_URL": "http://llm.local/v1"},
+            {"LLM_BASE_URL": "http://llm.local/v1"},
             clear=True,
         ):
             with patch.object(rag_llm, "OpenAI") as openai_class:

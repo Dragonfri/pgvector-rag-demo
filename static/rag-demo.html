@@ -162,6 +162,7 @@
 
         <button id="uploadButton" type="submit">업로드</button>
       </form>
+      <p id="processingSummary" class="muted" aria-live="polite"></p>
 
       <h2 style="margin-top:20px;">등록 문서</h2>
       <div id="documents" class="documents"></div>
@@ -188,6 +189,7 @@
     const userUuid = document.querySelector("#userUuid");
     const uploadForm = document.querySelector("#uploadForm");
     const uploadButton = document.querySelector("#uploadButton");
+    const processingSummaryEl = document.querySelector("#processingSummary");
     const chatButton = document.querySelector("#chatButton");
     const documentsEl = document.querySelector("#documents");
     const answerEl = document.querySelector("#answer");
@@ -234,6 +236,20 @@
 
     function clearChildren(element) {
       element.replaceChildren();
+    }
+
+    function formatProcessingSummary(processing) {
+      if (!processing) {
+        return "";
+      }
+      return [
+        `OCR ${processing.ocr_succeeded}/${processing.ocr_candidates}페이지`,
+        `이미지 분석 ${processing.vision_succeeded}/${processing.vision_candidates}개`,
+        `작은 이미지 제외 ${processing.skipped_small_images}개`,
+        `중복 이미지 제외 ${processing.skipped_duplicate_images}개`,
+        `한도 제외 ${processing.skipped_by_limit}개`,
+        `경고 ${processing.warning_count}개`,
+      ].join(" · ");
     }
 
     function createItem() {
@@ -310,12 +326,14 @@
     uploadForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       uploadButton.disabled = true;
+      processingSummaryEl.textContent = "";
       answerEl.textContent = "문서를 등록하는 중입니다.";
 
       try {
         const formData = new FormData(uploadForm);
         const body = await fetchJson("/rags/documents", { method: "POST", body: formData });
         answerEl.textContent = `등록 완료: ${body.document.title}, 청크=${body.document.chunk_count}`;
+        processingSummaryEl.textContent = formatProcessingSummary(body.processing);
         await loadDocuments();
       } catch (error) {
         showError(error);

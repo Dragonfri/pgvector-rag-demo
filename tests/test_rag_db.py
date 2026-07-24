@@ -25,6 +25,31 @@ class RagDbTest(unittest.TestCase):
         self.assertIn("RAG_DB_PASSWORD", str(ctx.exception))
         connect.assert_not_called()
 
+    def test_get_connection_preserves_nonblank_password_whitespace(self):
+        password = "  password with significant spaces  "
+        with (
+            patch.dict(os.environ, {"RAG_DB_PASSWORD": password}, clear=True),
+            patch("psycopg2.connect") as connect,
+        ):
+            import db.rag as rag_db
+
+            rag_db.get_rag_db_connection()
+
+        self.assertEqual(connect.call_args.kwargs["password"], password)
+
+    def test_get_connection_rejects_whitespace_only_database_password(self):
+        with (
+            patch.dict(os.environ, {"RAG_DB_PASSWORD": " \t\n "}, clear=True),
+            patch("psycopg2.connect") as connect,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                import db.rag as rag_db
+
+                rag_db.get_rag_db_connection()
+
+        self.assertIn("RAG_DB_PASSWORD", str(ctx.exception))
+        connect.assert_not_called()
+
     def test_insert_document_uses_provided_document_id(self):
         document_id = "12345678-1234-5678-1234-567812345678"
 

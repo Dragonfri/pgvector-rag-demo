@@ -13,8 +13,8 @@ def get_rag_db_connection():
         raise RuntimeError(
             "psycopg2 is required to open the RAG database connection. Install psycopg2 before using db.rag."
         ) from exc
-    password = os.getenv("RAG_DB_PASSWORD", "").strip()
-    if not password:
+    password = os.getenv("RAG_DB_PASSWORD", "")
+    if not password.strip():
         raise RuntimeError("RAG_DB_PASSWORD must be set before connecting to the RAG database.")
     return psycopg2.connect(
         user=os.getenv("RAG_DB_USER", "rag_demo"),

@@ -170,6 +170,11 @@ py -3.12 -m venv .venv
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
+```
+
+`Copy-Item .env.example .env` 직후, 어떤 `docker compose` 명령도 실행하기 전에 `.env`의 `RAG_DB_PASSWORD`를 비어 있지 않은 값으로 설정한다. 공백만으로 된 값은 유효하지 않다.
+
+```powershell
 docker compose up -d rag-postgres
 python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
 ```

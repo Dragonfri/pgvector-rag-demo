@@ -1,10 +1,11 @@
 from io import BytesIO
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import db.rag as rag_db
 from server import app
@@ -30,27 +31,131 @@ def _pdf_with_embedded_image() -> bytes:
     return raw_bytes
 
 
+def _cleanup_test_user_documents(user_uuid: str, asset_root: Path) -> list[str]:
+    connection = None
+    cursor = None
+    document_ids: list[str] = []
+    cleanup_error: BaseException | None = None
+    try:
+        connection = rag_db.get_rag_db_connection()
+        cursor = connection.cursor()
+        cursor.execute(
+            "DELETE FROM rag_documents WHERE user_uuid = %s RETURNING id",
+            (user_uuid,),
+        )
+        document_ids = [str(row[0]) for row in cursor.fetchall()]
+        connection.commit()
+        cursor.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM rag_documents WHERE user_uuid = %s),
+                (
+                    SELECT COUNT(*)
+                    FROM rag_chunks c
+                    JOIN rag_documents d ON d.id = c.document_id
+                    WHERE d.user_uuid = %s
+                )
+            """,
+            (user_uuid, user_uuid),
+        )
+        remaining_documents, remaining_chunks = cursor.fetchone()
+        if remaining_documents or remaining_chunks:
+            raise AssertionError(
+                f"Cleanup left {remaining_documents} documents and {remaining_chunks} chunks for {user_uuid}."
+            )
+    except BaseException as exc:
+        cleanup_error = exc
+        if connection is not None:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+
+    asset_errors: list[Exception] = []
+    for document_id in document_ids:
+        try:
+            delete_document_assets(document_id, root=asset_root)
+        except Exception as exc:
+            asset_errors.append(exc)
+
+    if cleanup_error is not None:
+        raise cleanup_error
+    if asset_errors:
+        raise asset_errors[0]
+    return document_ids
+
+
+class RagIntegrationCleanupTest(unittest.TestCase):
+    def test_cleanup_deletes_all_user_documents_then_their_assets_and_verifies_rows_are_gone(self):
+        asset_root = Path("test-assets")
+        connection = MagicMock()
+        cursor = connection.cursor.return_value
+        cursor.fetchall.return_value = [("document-one",), ("document-two",)]
+        cursor.fetchone.return_value = (0, 0)
+
+        with (
+            patch.object(rag_db, "get_rag_db_connection", return_value=connection),
+            patch.object(sys.modules[__name__], "delete_document_assets") as delete_assets,
+        ):
+            _cleanup_test_user_documents("integration-user", asset_root)
+
+        self.assertIn("DELETE FROM rag_documents", cursor.execute.call_args_list[0].args[0])
+        self.assertIn("RETURNING id", cursor.execute.call_args_list[0].args[0])
+        self.assertEqual(cursor.execute.call_args_list[0].args[1], ("integration-user",))
+        self.assertEqual(
+            delete_assets.call_args_list,
+            [
+                call("document-one", root=asset_root),
+                call("document-two", root=asset_root),
+            ],
+        )
+        self.assertIn("rag_chunks", cursor.execute.call_args_list[1].args[0])
+        self.assertEqual(cursor.execute.call_args_list[1].args[1], ("integration-user", "integration-user"))
+        connection.commit.assert_called_once()
+        cursor.close.assert_called_once()
+        connection.close.assert_called_once()
+
+    def test_cleanup_removes_returned_assets_when_database_cleanup_raises(self):
+        asset_root = Path("test-assets")
+        connection = MagicMock()
+        cursor = connection.cursor.return_value
+        cursor.fetchall.return_value = [("document-one",)]
+        connection.commit.side_effect = RuntimeError("database cleanup failed")
+
+        with (
+            patch.object(rag_db, "get_rag_db_connection", return_value=connection),
+            patch.object(sys.modules[__name__], "delete_document_assets") as delete_assets,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "database cleanup failed"):
+                _cleanup_test_user_documents("integration-user", asset_root)
+
+        delete_assets.assert_called_once_with("document-one", root=asset_root)
+
+
 @unittest.skipUnless(
     os.getenv("RAG_RUN_INTEGRATION") == "1",
     "set RAG_RUN_INTEGRATION=1 to run PostgreSQL integration tests",
 )
 class RagPostgresqlIntegrationTest(unittest.TestCase):
-    def _delete_document(self, document_id: str) -> None:
-        connection = rag_db.get_rag_db_connection()
-        cursor = connection.cursor()
-        try:
-            cursor.execute("DELETE FROM rag_documents WHERE id = %s", (document_id,))
-            connection.commit()
-        finally:
-            cursor.close()
-            connection.close()
-
     def test_upload_search_preview_and_chat_use_real_postgresql_and_cleanup_assets(self):
         from starlette.testclient import TestClient
 
         user_uuid = f"integration-{uuid.uuid4()}"
         title = "Integration PDF"
-        document_id = None
+        test_error: BaseException | None = None
 
         with TemporaryDirectory() as temporary_directory:
             asset_root = Path(temporary_directory) / "assets"
@@ -108,11 +213,22 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                         self.assertEqual(chat_response.status_code, 200, chat_response.text)
                         self.assertEqual(chat_response.json()["chat"], "controlled integration answer")
                         self.assertEqual(chat_response.json()["sources"][0]["document_id"], document_id)
+                except BaseException as exc:
+                    test_error = exc
+                    raise
                 finally:
-                    if document_id is not None:
-                        self._delete_document(document_id)
-                        delete_document_assets(document_id, root=asset_root)
-                        self.assertFalse((asset_root / document_id).exists())
+                    try:
+                        deleted_document_ids = _cleanup_test_user_documents(user_uuid, asset_root)
+                    except Exception as cleanup_error:
+                        if test_error is None:
+                            raise
+                        print(
+                            f"Integration cleanup failed without masking the test failure: {cleanup_error!r}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        for deleted_document_id in deleted_document_ids:
+                            self.assertFalse((asset_root / deleted_document_id).exists())
 
 
 if __name__ == "__main__":

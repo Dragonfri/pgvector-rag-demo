@@ -1,5 +1,8 @@
 import json
 import os
+import subprocess
+import sys
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -197,6 +200,69 @@ class RagVisionTest(unittest.TestCase):
                 analyzer.analyze_ocr_page(b"page", page=1)
 
         self.assertTrue(ctx.exception.fatal)
+
+    def test_module_import_succeeds_when_openai_package_is_unavailable(self):
+        script = textwrap.dedent(
+            """
+            import builtins
+
+            real_import = builtins.__import__
+
+            def import_without_openai(name, *args, **kwargs):
+                if name == "openai" or name.startswith("openai."):
+                    raise ModuleNotFoundError("openai is unavailable")
+                return real_import(name, *args, **kwargs)
+
+            builtins.__import__ = import_without_openai
+            import util.rag_vision
+            """
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=os.getcwd(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_openai_package_is_a_fatal_client_creation_error(self):
+        script = textwrap.dedent(
+            """
+            import builtins
+
+            real_import = builtins.__import__
+
+            def import_without_openai(name, *args, **kwargs):
+                if name == "openai" or name.startswith("openai."):
+                    raise ModuleNotFoundError("openai is unavailable")
+                return real_import(name, *args, **kwargs)
+
+            builtins.__import__ = import_without_openai
+
+            from util.rag_vision import OpenAIVisionAnalyzer, VisionError
+
+            try:
+                OpenAIVisionAnalyzer().analyze_ocr_page(b"page", page=1)
+            except VisionError as exc:
+                if not exc.fatal:
+                    raise AssertionError("client creation failure must be fatal")
+            else:
+                raise AssertionError("client creation failure must raise VisionError")
+            """
+        )
+
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=os.getcwd(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

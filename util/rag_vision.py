@@ -4,7 +4,14 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from openai import AuthenticationError, PermissionDeniedError
+try:
+    from openai import AuthenticationError, PermissionDeniedError
+except ModuleNotFoundError:
+    class AuthenticationError(Exception):
+        pass
+
+    class PermissionDeniedError(Exception):
+        pass
 
 from util.rag_llm import build_llm_client
 

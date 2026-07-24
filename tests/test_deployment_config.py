@@ -37,6 +37,72 @@ class DeploymentConfigTest(unittest.TestCase):
         self.assertIn(command, readme)
         self.assertIn(command, spec)
 
+    def test_example_includes_pdf_ocr_and_vision_defaults(self):
+        env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+
+        expected_lines = {
+            "RAG_OCR_ENABLED=true",
+            "RAG_VISION_ENABLED=true",
+            "RAG_VISION_MODEL=gpt-5.4-mini",
+            "RAG_OCR_MIN_TEXT_CHARS=80",
+            "RAG_OCR_RENDER_DPI=150",
+            "RAG_OCR_MAX_PAGES=30",
+            "RAG_VISION_MIN_IMAGE_SIDE=100",
+            "RAG_VISION_MIN_IMAGE_AREA=40000",
+            "RAG_VISION_MAX_IMAGE_SIDE=2048",
+            "RAG_VISION_MAX_IMAGES=40",
+            "RAG_VISION_MAX_TOKENS=1200",
+        }
+
+        self.assertTrue(expected_lines.issubset(set(env_example.splitlines())))
+
+    def test_readme_documents_pdf_enrichment_controls_and_operational_cost(self):
+        readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+
+        expected_text = (
+            "80자 미만",
+            "작은 이미지와 중복 이미지",
+            "부분 성공",
+            "RAG_OCR_ENABLED=false",
+            "RAG_VISION_ENABLED=false",
+            "비용",
+            "지연",
+            "RAG_RUN_VISION_INTEGRATION=1",
+            "OCR 또는 Vision API를 호출하지 않습니다",
+            "선별된 이미지가 없",
+        )
+        for text in expected_text:
+            with self.subTest(text=text):
+                self.assertIn(text, readme)
+
+    def test_spec_documents_exact_pdf_enrichment_contract(self):
+        spec = (PROJECT_ROOT / "docs" / "rag-demo-spec.md").read_text(encoding="utf-8")
+
+        expected_text = (
+            "크기 필터 → SHA-256 중복 제거 → 문서당 개수 제한",
+            "OCR 후보를 모두 처리한 뒤 Vision 이미지를 처리",
+            "<!-- source_type=ocr; page=3 -->",
+            "<!-- source_type=vision; page=3; image_index=2; kind=chart -->",
+            '"ocr_candidates"',
+            '"ocr_succeeded"',
+            '"vision_candidates"',
+            '"vision_succeeded"',
+            '"skipped_small_images"',
+            '"skipped_duplicate_images"',
+            '"skipped_by_limit"',
+            '"warning_count"',
+            '"warnings"',
+            "부분 성공",
+            "fatal",
+            "RAG_OCR_ENABLED=false",
+            "RAG_VISION_ENABLED=false",
+            "RAG_RUN_VISION_INTEGRATION=1",
+            "OCR 또는 Vision API 호출은 0회",
+        )
+        for text in expected_text:
+            with self.subTest(text=text):
+                self.assertIn(text, spec)
+
 
 if __name__ == "__main__":
     unittest.main()

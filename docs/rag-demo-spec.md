@@ -4,7 +4,7 @@
 
 이 프로젝트는 사용자가 문서를 업로드하고 질문하면, 저장된 문서에서 관련 내용을 검색해 LLM 답변에 반영하는 독립 실행형 RAG 데모다.
 
-현재 범위는 TXT, Markdown, PDF의 텍스트 변환, PDF 표와 내장 이미지 추출, 문자 기반 청킹, OpenAI 임베딩 생성, pgvector 검색, LLM 답변 생성, 출처 청크 표시다. 사용자 인증과 권한 검증, OCR, Vision 이미지 설명, 수식의 구조화된 복원은 포함하지 않는다. OCR과 Vision은 명시적으로 보류된 기능이다.
+현재 범위는 TXT, Markdown, PDF의 텍스트 변환, PDF 표와 내장 이미지 추출, 저텍스트 PDF 페이지 OCR, 선별된 이미지의 Vision 분석, 문자 기반 청킹, OpenAI 임베딩 생성, pgvector 검색, LLM 답변 생성, 출처 청크 표시다. 사용자 인증과 권한 검증, 로컬 OCR 엔진, 비동기 작업 큐, 기존 문서 일괄 재처리는 포함하지 않는다.
 
 ## 2. 실행 구조
 
@@ -15,21 +15,22 @@
     -> FastAPI (로컬 .venv, 포트 8000)
         -> PostgreSQL 16 + pgvector (Docker, 호스트 포트 15432)
         -> 로컬 이미지 자산 디렉터리 (data/rag-assets)
+        -> OpenAI OCR/Vision API (선별된 PDF 대상만)
         -> OpenAI Embedding API
         -> OpenAI 또는 OpenAI 호환 LLM API
 ```
 
 `docker compose up -d --build`를 사용하면 `rag-api`와 `rag-postgres`를 함께 실행할 수 있다. 이 경우 `rag-api`는 Compose 네트워크에서 `rag-postgres:5432`로 DB에 연결한다. 로컬 FastAPI 실행에서는 `.env`의 기본값인 `RAG_DB_HOST=127.0.0.1`, `RAG_DB_PORT=15432`를 사용한다. Compose가 노출하는 API와 DB 포트는 기본적으로 `127.0.0.1`에만 바인딩한다.
 
-임베딩 생성과 LLM 답변 생성은 별도 API 호출이다. 임베딩 모델을 바꿔도 LLM 모델이 자동으로 바뀌지 않는다.
+PDF OCR/Vision, 임베딩 생성, LLM 답변 생성은 각각 별도 API 호출이다. OCR/Vision과 답변 생성이 기본적으로 같은 모델 이름을 사용하더라도 `RAG_VISION_MODEL`과 `LLM_MODEL_NAME`은 독립 설정이다.
 
 ## 3. 문서 등록과 변환
 
 문서 업로드 API는 `.txt`, `.md`, `.pdf` 파일만 받는다. TXT와 Markdown은 UTF-8 또는 UTF-8 BOM 텍스트로 읽고 줄바꿈을 정규화한다. 빈 문서와 지원하지 않는 확장자 또는 MIME 형식은 거부한다.
 
-PDF는 PyMuPDF로 페이지 텍스트와 내장 이미지를 추출하고, pdfplumber로 표를 추출해 Markdown으로 변환한다. 변환된 Markdown에는 원본 유형, 페이지, 섹션 등의 출처 메타데이터가 포함될 수 있다. 추출 이미지는 `data/rag-assets/{document_id}`에 저장되고, 변환 Markdown은 `/rags/documents/{document_id}/assets/{filename}` URL로 이미지를 참조한다.
+PDF는 PyMuPDF로 페이지 텍스트와 내장 이미지를 추출하고, pdfplumber로 표를 추출해 Markdown으로 변환한다. 저텍스트 페이지는 OCR 후보로 렌더링하고, 기준을 통과한 내장 이미지는 Vision 후보로 선별한다. 성공한 OCR 본문과 Vision의 설명·문자·표·수식은 기존 요소와 합쳐 Markdown, 청크, 임베딩, 검색 문맥에 포함한다. 추출 이미지는 `data/rag-assets/{document_id}`에 저장되고, 변환 Markdown은 `/rags/documents/{document_id}/assets/{filename}` URL로 이미지를 참조한다.
 
-PDF의 이미지 안 텍스트는 OCR하지 않는다. 그림, 차트, 도표의 의미를 Vision 모델로 설명하지 않으며, 이미지 자체나 그 설명은 임베딩과 RAG 답변 문맥에 포함되지 않는다. 표, 다단 레이아웃, 각주, 수식은 추출기 결과에 따라 순서나 구조가 달라질 수 있다. 수식은 LaTex 또는 MathML로 복원하지 않는다.
+표, 다단 레이아웃, 각주, 수식은 로컬 추출기나 모델 결과에 따라 순서와 구조가 달라질 수 있다. 모델에는 이미지에서 직접 확인할 수 있는 정보만 요청하고, 읽을 수 없는 내용을 추측하지 않도록 한다. OCR/Vision 실패 메시지, API 예외 내용, Base64 이미지 데이터는 Markdown에 넣지 않는다.
 
 원본 TXT, Markdown, PDF 바이너리는 DB에 저장하지 않는다. DB에는 변환된 Markdown과 검색용 청크만 저장한다.
 
@@ -110,6 +111,32 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 
 `/rags/search` 요청 본문은 `user_uuid`, `query`, 선택적 `top_k`다. `/rags/chat` 요청 본문은 `user_uuid`, `question`, 선택적 `top_k`다. 두 요청의 `top_k`는 1에서 20 사이여야 한다. 검색 결과가 없는 채팅 요청은 오류를 반환한다.
 
+`POST /rags/documents`가 성공하면 기존 `document`와 함께 요청에서만 사용하는 `processing`을 반환한다. `processing`은 DB에 별도 저장하지 않는다.
+
+```json
+{
+  "document": {
+    "document_id": "문서 UUID"
+  },
+  "processing": {
+    "ocr_candidates": 4,
+    "ocr_succeeded": 3,
+    "vision_candidates": 10,
+    "vision_succeeded": 8,
+    "skipped_small_images": 5,
+    "skipped_duplicate_images": 2,
+    "skipped_by_limit": 1,
+    "warning_count": 2,
+    "warnings": [
+      "4페이지 OCR 분석에 실패했습니다.",
+      "3페이지 이미지 2 분석에 실패했습니다."
+    ]
+  }
+}
+```
+
+`ocr_candidates`와 `vision_candidates`는 각 필터와 문서당 한도를 적용한 뒤 실제 호출 대상으로 선별된 수다. `skipped_by_limit`는 OCR·Vision 개수 한도 초과 대상과 fatal 오류 뒤 중단된 남은 대상을 합산한다. `warning_count`는 `warnings` 배열 길이와 같다. UI는 성공 수, 후보 수, 작은 이미지·중복·한도 제외 수, 경고 수만 한 줄로 표시하고 `warnings` 상세 문구는 렌더링하지 않는다.
+
 ## 9. 환경 변수
 
 | 변수 | 로컬 기본값 또는 예시 | 설명 |
@@ -132,8 +159,21 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 | `RAG_TOP_K` | `5` | 기본 검색 청크 수 |
 | `RAG_CONTEXT_MAX_CHARS` | `3000` | LLM 참고 문맥 최대 문자 수 |
 | `RAG_ASSET_DIR` | `data/rag-assets` | 추출 이미지 저장 위치 |
+| `RAG_OCR_ENABLED` | `true` | 저텍스트 페이지 렌더링과 OCR 활성화 |
+| `RAG_VISION_ENABLED` | `true` | 선별 이미지 Vision 분석 활성화 |
+| `RAG_VISION_MODEL` | `gpt-5.4-mini` | OCR과 Vision 요청 모델 |
+| `RAG_OCR_MIN_TEXT_CHARS` | `80` | OCR 후보 판별용 정규화 텍스트 문자 수 |
+| `RAG_OCR_RENDER_DPI` | `150` | OCR 후보 페이지 PNG 렌더링 DPI |
+| `RAG_OCR_MAX_PAGES` | `30` | 문서당 OCR 호출 대상 최대 페이지 수 |
+| `RAG_VISION_MIN_IMAGE_SIDE` | `100` | Vision 이미지의 최소 짧은 변(px) |
+| `RAG_VISION_MIN_IMAGE_AREA` | `40000` | Vision 이미지의 최소 면적(px²) |
+| `RAG_VISION_MAX_IMAGE_SIDE` | `2048` | 전송 이미지의 최대 긴 변(px) |
+| `RAG_VISION_MAX_IMAGES` | `40` | 문서당 Vision 호출 대상 최대 이미지 수 |
+| `RAG_VISION_MAX_TOKENS` | `1200` | OCR/Vision 요청당 최대 출력 토큰 |
 
 `LLM_BASE_URL`이 `https://api.openai.com`의 정확한 호스트일 때만, OpenAI를 LLM으로 사용할 때 `LLM_API_KEY`가 비어 있으면 `OPENAI_API_KEY`를 대체 키로 사용한다. 다른 OpenAI 호환 LLM 서버는 `LLM_API_KEY`가 비어 있으면 클라이언트 초기화용 기본 키 `vllm`을 사용한다.
+
+`RAG_OCR_ENABLED`와 `RAG_VISION_ENABLED`는 공백이나 대소문자 변형 없이 정확히 `true` 또는 `false`여야 한다. 선별 기준과 개수·크기 한도는 0이 아닌 양의 정수여야 한다. `RAG_VISION_MODEL`의 값이 비어 있으면 코드 기본값 `gpt-5.4-mini`를 사용하고, `RAG_VISION_MAX_TOKENS`는 Vision 요청의 `max_completion_tokens`로 전달한다.
 
 API 키와 DB 비밀번호는 Git에 저장하지 않는다. `.env` 또는 현재 PowerShell 세션의 환경 변수로 주입한다.
 
@@ -146,19 +186,86 @@ API 키와 DB 비밀번호는 Git에 저장하지 않는다. `.env` 또는 현�
 - 문서 목록, 검색, 미리보기는 `user_uuid`를 이용하지만 인증이나 권한 검증은 하지 않는다.
 - 이미지 조회 경로는 현재 사용자 검증 없이 문서 UUID와 파일 이름으로 접근한다.
 - 파일 크기 제한, 악성 파일 검사, API rate limit, 업로드 중복 제거가 없다.
-- OpenAI 또는 호환 LLM에 전달하는 참고 문맥에는 문서 원문 일부가 포함될 수 있으므로 민감 문서의 외부 전송 정책을 먼저 정해야 한다.
+- OpenAI OCR/Vision에는 선별된 PDF 페이지와 이미지가, OpenAI 또는 호환 LLM에는 문서 원문 일부가 전송될 수 있으므로 민감 문서의 외부 전송 정책을 먼저 정해야 한다.
 - DB 비밀번호와 API 키는 운영 환경에서 secret manager로 관리해야 한다.
 
-## 11. 보류된 OCR과 Vision
+## 11. PDF OCR과 Vision
 
-OCR과 Vision은 현재 구현하지 않으며, 현재 릴리스의 처리 경로에 포함하지 않는다.
+### 11.1 자동 선별과 호출 순서
 
-- PDF 내장 이미지는 파일로 추출하고 Markdown에 URL만 기록한다.
-- 이미지 안 글자는 OCR하지 않는다.
-- 그림, 차트, 구조화된 표의 의미는 Vision 모델로 해석하지 않는다.
-- 이미지와 OCR/Vision 결과는 임베딩, 검색, LLM 답변에 반영하지 않는다.
+PDF 페이지를 페이지 번호 순서로 읽어 정규화된 텍스트 길이를 계산한다. 길이가 `RAG_OCR_MIN_TEXT_CHARS`보다 작은 페이지, 즉 기본 설정에서는 80자 미만인 페이지만 OCR 후보가 된다. 비교는 엄격한 `<`이므로 정확히 80자인 페이지는 후보가 아니다. OCR이 활성화된 경우에만 후보 페이지를 `RAG_OCR_RENDER_DPI=150`인 PNG로 렌더링하며, 후보 중 앞의 `RAG_OCR_MAX_PAGES=30`개만 선택한다.
 
-향후 기능으로 도입할 경우에는 로컬 OCR, 이미지 입력을 지원하는 Vision 모델, 출처와 생성 모델 메타데이터, 재처리 또는 재임베딩 절차를 별도 설계와 검증 후 추가해야 한다. 이 문서는 그러한 기능이 현재 제공된다는 뜻이 아니다.
+내장 이미지는 페이지 번호와 PyMuPDF 이미지 순서대로 검사한다. 선별 순서는 **크기 필터 → SHA-256 중복 제거 → 문서당 개수 제한**이다.
+
+1. 짧은 변이 `RAG_VISION_MIN_IMAGE_SIDE=100`px보다 작거나 면적이 `RAG_VISION_MIN_IMAGE_AREA=40000`px²보다 작으면 작은 이미지로 제외한다.
+2. 작은 이미지가 아닌 자산의 원본 바이트 SHA-256을 비교해 같은 바이트가 이미 나타났으면 중복 이미지로 제외한다.
+3. 앞의 필터를 통과한 고유 이미지 중 앞의 `RAG_VISION_MAX_IMAGES=40`개만 선택한다.
+
+선택 이미지는 긴 변이 `RAG_VISION_MAX_IMAGE_SIDE=2048`px를 넘을 때 LANCZOS로 비율을 유지해 축소한다. 투명 이미지는 PNG로, 불투명 이미지는 품질 90의 JPEG로 전송한다. OCR 후보를 모두 처리한 뒤 Vision 이미지를 처리하며, 두 목록 안에서는 선별 순서를 유지한다. 요청은 업로드 threadpool 안에서 하나씩 순차 실행한다.
+
+`RAG_OCR_ENABLED=false`는 OCR 후보 수집과 페이지 렌더링, OCR 호출을 모두 끈다. `RAG_VISION_ENABLED=false`는 Vision 선별과 호출을 끄지만 내장 이미지의 로컬 추출·저장과 Markdown 링크는 유지한다. 두 기능은 독립적으로 비활성화할 수 있다.
+
+각 페이지의 정규화된 텍스트가 80자 이상이고 크기·중복·개수 필터 뒤 선별된 이미지가 없는 텍스트 전용 PDF에서는 분석기와 클라이언트를 만들지 않으므로 OCR 또는 Vision API 호출은 0회다. 이 무호출 조건은 추가 OCR/Vision 호출에 관한 것이며, 업로드 청크의 기존 임베딩 API 호출까지 생략한다는 뜻은 아니다.
+
+### 11.2 모델 결과와 Markdown
+
+OCR과 Vision은 `RAG_VISION_MODEL=gpt-5.4-mini`, 이미지 상세도 `high`, JSON Schema Structured Output, `RAG_VISION_MAX_TOKENS=1200`을 사용한다. 결과는 다음 필드만 허용한다.
+
+```json
+{
+  "kind": "scanned_page | figure | chart | diagram | table | formula | photo | other",
+  "ocr_text": "이미지에서 확인한 문자",
+  "description": "객관적인 설명",
+  "table_markdown": "| 열 | 열 |",
+  "formulas_latex": ["E = mc^2"],
+  "warnings": ["읽을 수 없는 레이블"]
+}
+```
+
+성공한 보강 요소는 페이지 번호, 요소 종류, `image_index` 순으로 다시 정렬한다. 요소 종류의 정확한 순서는 `text → ocr → table → figure → vision`이다. 기존의 짧은 로컬 텍스트와 이미지 링크를 삭제하거나 대체하지 않는다.
+
+OCR 내용 앞에는 다음 metadata 주석을 기록한다. OCR의 비어 있지 않은 `ocr_text`, 설명, 표, 수식을 순서대로 출력한다.
+
+```markdown
+<!-- source_type=ocr; page=3 -->
+OCR로 복원한 본문
+```
+
+Vision 내용은 해당 페이지의 `figure` 요소 다음에 배치하며 다음 제목과 metadata를 사용한다. 같은 페이지에 이미지가 여러 개면 모든 `figure` 요소 뒤에 `image_index` 순서로 Vision 요소가 이어진다. 설명, 이미지 내 텍스트, 표, 수식 중 비어 있지 않은 값만 출력한다.
+
+```markdown
+### Figure 2 분석
+<!-- source_type=vision; page=3; image_index=2; kind=chart -->
+- 설명: 두 모델의 정확도를 비교한 차트다.
+- 이미지 내 텍스트: Accuracy, Model A, Model B
+
+| Model | Accuracy |
+| --- | --- |
+| Model A | 91.2% |
+
+- 수식: $E = mc^2$
+```
+
+분석 결과가 성공했더라도 출력할 내용이 모두 비어 있으면 metadata와 분석 제목을 추가하지 않는다. 실패 메시지, SDK 예외, 인증 정보, 이미지 Base64는 Markdown과 클라이언트 UI에 노출하지 않는다.
+
+### 11.3 부분 성공과 중단 정책
+
+다음 오류는 부분 성공으로 처리하고 경고를 추가한 뒤 다음 대상을 계속 처리한다.
+
+- 개별 OCR 또는 Vision 요청의 일반 오류
+- JSON 파싱, 필드, `kind` 검증 실패
+- 개별 이미지 변환 실패
+- OCR 페이지 수 또는 Vision 이미지 수 한도 초과
+
+성공한 보강 내용은 그대로 Markdown과 청크에 포함하고, 로컬 추출과 임베딩·DB 저장이 성공하면 문서 업로드도 성공한다. 모델 요청의 원문 예외 메시지는 반환하지 않고 페이지와 이미지 번호가 포함된 일반 경고만 `processing.warnings`에 기록한다.
+
+인증 실패, 권한 실패, OpenAI 클라이언트 구성 실패는 `fatal`로 분류한다. OCR 중 fatal이 발생하면 남은 OCR 후보와 선별된 모든 Vision 이미지를 호출하지 않는다. Vision 중 fatal이 발생하면 남은 Vision 이미지를 호출하지 않는다. 중단된 대상 수는 `skipped_by_limit`에 더하고, 이미 성공한 결과와 로컬 추출 결과는 보존하므로 이 경우도 업로드는 부분 성공할 수 있다. 애플리케이션은 SDK 기본 재시도 외에 별도 무제한 재시도를 추가하지 않는다.
+
+손상된 PDF나 로컬 추출 파이프라인 실패, 생성된 청크 없음, 임베딩 실패, 자산 저장 실패, DB 저장 실패는 전체 업로드를 중단한다.
+
+### 11.4 비용과 지연
+
+저텍스트 OCR 후보와 선별된 Vision 이미지마다 별도 모델 호출이 순차 실행되므로 후보 수에 비례해 API 비용과 업로드 지연이 증가한다. OCR·Vision 개수 한도, 이미지 축소, 출력 토큰 한도는 한 문서의 비용과 처리 시간을 제한한다. 충분한 텍스트와 선별 이미지가 없는 PDF에는 OCR/Vision 비용과 지연이 추가되지 않지만, 기존 임베딩 비용과 지연은 그대로 발생한다. 실제 호출 수와 제외 수는 업로드 응답의 `processing` 및 UI 요약으로 확인한다.
 
 ## 12. 확인 절차
 
@@ -187,4 +294,12 @@ python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
 $env:RAG_RUN_INTEGRATION = "1"
 python -m unittest tests.test_rag_integration -v
 Remove-Item Env:RAG_RUN_INTEGRATION
+```
+
+실제 OpenAI Vision 검증은 기본 discover에서 건너뛰는 opt-in live test다. `RAG_RUN_VISION_INTEGRATION=1`을 명시한 경우에만 한 페이지·한 이미지 수준의 제한된 실제 호출을 실행한다. 이 테스트는 실제 API 비용과 네트워크 지연을 발생시키므로 사용자가 비용 발생과 외부 전송에 명시적으로 동의한 경우에만 별도로 실행한다. 자연어 문장 전체를 고정 비교하지 않고 결과 종류와 비어 있지 않은 OCR 내용만 확인한다.
+
+```powershell
+$env:RAG_RUN_VISION_INTEGRATION = "1"
+python -m unittest tests.test_rag_vision_live -v
+Remove-Item Env:RAG_RUN_VISION_INTEGRATION
 ```

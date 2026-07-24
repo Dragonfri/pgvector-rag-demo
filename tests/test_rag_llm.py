@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from util import rag_llm
-from util.rag_llm import create_chat_completion
+from util.rag_llm import _is_openai_base_url, create_chat_completion
 
 
 class _FakeCompletions:
@@ -31,6 +31,68 @@ class _FakeClient:
 
 
 class RagLlmTest(unittest.TestCase):
+    def test_openai_url_detection_requires_https_and_exact_hostname(self):
+        self.assertTrue(_is_openai_base_url("https://api.openai.com/v1"))
+
+        for base_url in (
+            "http://api.openai.com/v1",
+            "https://api.openai.com.attacker.example/v1",
+            "https://attacker.example/api.openai.com/v1",
+        ):
+            with self.subTest(base_url=base_url):
+                self.assertFalse(_is_openai_base_url(base_url))
+
+    def test_build_llm_client_does_not_send_openai_key_to_lookalike_host(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com.attacker.example/v1",
+                "OPENAI_API_KEY": "embedding-key",
+            },
+            clear=True,
+        ):
+            with patch.object(rag_llm, "OpenAI") as openai_class:
+                rag_llm.build_llm_client()
+
+        openai_class.assert_called_once_with(
+            api_key="vllm",
+            base_url="https://api.openai.com.attacker.example/v1",
+        )
+
+    def test_build_llm_client_does_not_send_openai_key_to_http_openai_url(self):
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "http://api.openai.com/v1",
+                "OPENAI_API_KEY": "embedding-key",
+            },
+            clear=True,
+        ):
+            with patch.object(rag_llm, "OpenAI") as openai_class:
+                rag_llm.build_llm_client()
+
+        openai_class.assert_called_once_with(
+            api_key="vllm",
+            base_url="http://api.openai.com/v1",
+        )
+
+    def test_create_chat_completion_uses_max_tokens_for_non_openai_lookalike_url(self):
+        client = _FakeClient()
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://attacker.example/api.openai.com/v1",
+                "LLM_MODEL_NAME": "demo-model",
+                "OPENAI_API_KEY": "embedding-key",
+            },
+            clear=True,
+        ):
+            create_chat_completion([{"role": "user", "content": "hi"}], client=client)
+
+        self.assertNotIn("max_completion_tokens", client.chat.completions.kwargs)
+        self.assertEqual(client.chat.completions.kwargs.get("max_tokens"), 768)
+
     def test_create_chat_completion_uses_small_default_output_budget(self):
         client = _FakeClient()
 

@@ -1,4 +1,5 @@
 import unittest
+import os
 from unittest.mock import patch
 
 from db.rag import (
@@ -11,6 +12,19 @@ from db.rag import (
 
 
 class RagDbTest(unittest.TestCase):
+    def test_get_connection_requires_non_empty_database_password(self):
+        with (
+            patch.dict(os.environ, {"RAG_DB_PASSWORD": ""}, clear=True),
+            patch("psycopg2.connect") as connect,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                import db.rag as rag_db
+
+                rag_db.get_rag_db_connection()
+
+        self.assertIn("RAG_DB_PASSWORD", str(ctx.exception))
+        connect.assert_not_called()
+
     def test_insert_document_uses_provided_document_id(self):
         document_id = "12345678-1234-5678-1234-567812345678"
 

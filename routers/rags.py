@@ -4,6 +4,7 @@ import uuid
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 import db.rag as rag_db
 from entity.rag import RagChatRequest, RagSearchRequest
@@ -48,10 +49,77 @@ def _http_error_from_exception(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=str(exc))
 
 
+def _list_documents(user_uuid: str | None) -> list[dict]:
+    return rag_db.list_documents(user_uuid)
+
+
+def _get_document_preview(user_uuid: str, document_id: str) -> dict | None:
+    return rag_db.get_document_preview(user_uuid, document_id)
+
+
+def _get_document_asset_path(document_id: str, filename: str):
+    return get_document_asset_path(document_id, filename)
+
+
+def _create_document(
+    user_uuid: str,
+    title: str,
+    filename: str | None,
+    content_type: str | None,
+    raw_bytes: bytes,
+    document_id: str,
+    chunk_size: int,
+    overlap: int,
+) -> dict:
+    extracted = extract_document(
+        filename or "",
+        content_type,
+        raw_bytes,
+        asset_url_prefix=f"/rags/documents/{document_id}/assets",
+    )
+    chunks = split_text(extracted.text, chunk_size=chunk_size, overlap=overlap)
+    if not chunks:
+        raise ValueError("저장할 청크가 없습니다.")
+
+    chunk_rows = [{"content": chunk, "embedding": create_embedding(chunk)} for chunk in chunks]
+    save_document_assets(document_id, extracted.assets)
+    try:
+        return rag_db.insert_document(
+            user_uuid=user_uuid,
+            title=title,
+            filename=filename,
+            content_type=content_type,
+            converted_markdown=extracted.text,
+            chunks=chunk_rows,
+            document_id=document_id,
+        )
+    except Exception:
+        delete_document_assets(document_id)
+        raise
+
+
+def _search(user_uuid: str, query: str, top_k: int) -> list[dict]:
+    query_embedding = create_embedding(query)
+    return rag_db.search_chunks(user_uuid, query_embedding, top_k)
+
+
+def _chat(
+    user_uuid: str,
+    question: str,
+    top_k: int,
+    max_context_chars: int,
+) -> tuple[str, list[dict]]:
+    query_embedding = create_embedding(question)
+    chunks = rag_db.search_chunks(user_uuid, query_embedding, top_k)
+    require_retrieved_chunks(chunks)
+    messages = build_rag_messages(question, chunks, max_context_chars=max_context_chars)
+    return create_chat_completion(messages), chunks
+
+
 @router.get("/documents")
 async def documents(user_uuid: str | None = None):
     try:
-        return {"documents": rag_db.list_documents(user_uuid)}
+        return {"documents": await run_in_threadpool(_list_documents, user_uuid)}
     except Exception as exc:
         raise _http_error_from_exception(exc) from exc
 
@@ -59,7 +127,7 @@ async def documents(user_uuid: str | None = None):
 @router.get("/documents/{document_id}/preview")
 async def document_preview(document_id: str, user_uuid: str):
     try:
-        document = rag_db.get_document_preview(user_uuid, document_id)
+        document = await run_in_threadpool(_get_document_preview, user_uuid, document_id)
         if document is None:
             raise HTTPException(status_code=404, detail="문서를 찾을 수 없습니다.")
         return {"document": document}
@@ -72,7 +140,7 @@ async def document_preview(document_id: str, user_uuid: str):
 @router.get("/documents/{document_id}/assets/{filename}")
 async def document_asset(document_id: str, filename: str):
     try:
-        asset_path = get_document_asset_path(document_id, filename)
+        asset_path = await run_in_threadpool(_get_document_asset_path, document_id, filename)
         if asset_path is None:
             raise HTTPException(status_code=404, detail="이미지를 찾을 수 없습니다.")
         return FileResponse(asset_path)
@@ -91,35 +159,17 @@ async def create_document(
     try:
         document_id = str(uuid.uuid4())
         raw_bytes = await file.read()
-        extracted = extract_document(
-            file.filename or "",
+        document = await run_in_threadpool(
+            _create_document,
+            user_uuid,
+            title,
+            file.filename,
             file.content_type,
             raw_bytes,
-            asset_url_prefix=f"/rags/documents/{document_id}/assets",
+            document_id,
+            _get_int_env("RAG_CHUNK_SIZE", 1000),
+            _get_int_env("RAG_CHUNK_OVERLAP", 200),
         )
-        chunks = split_text(
-            extracted.text,
-            chunk_size=_get_int_env("RAG_CHUNK_SIZE", 1000),
-            overlap=_get_int_env("RAG_CHUNK_OVERLAP", 200),
-        )
-        if not chunks:
-            raise ValueError("저장할 청크가 없습니다.")
-
-        chunk_rows = [{"content": chunk, "embedding": create_embedding(chunk)} for chunk in chunks]
-        save_document_assets(document_id, extracted.assets)
-        try:
-            document = rag_db.insert_document(
-                user_uuid=user_uuid,
-                title=title,
-                filename=file.filename,
-                content_type=file.content_type,
-                converted_markdown=extracted.text,
-                chunks=chunk_rows,
-                document_id=document_id,
-            )
-        except Exception:
-            delete_document_assets(document_id)
-            raise
         return {"document": document}
     except Exception as exc:
         raise _http_error_from_exception(exc) from exc
@@ -129,8 +179,7 @@ async def create_document(
 async def search(request: RagSearchRequest):
     try:
         top_k = request.top_k or _get_int_env("RAG_TOP_K", 5)
-        query_embedding = create_embedding(request.query)
-        chunks = rag_db.search_chunks(request.user_uuid, query_embedding, top_k)
+        chunks = await run_in_threadpool(_search, request.user_uuid, request.query, top_k)
         return {"chunks": chunks}
     except Exception as exc:
         raise _http_error_from_exception(exc) from exc
@@ -140,15 +189,13 @@ async def search(request: RagSearchRequest):
 async def rag_chat(request: RagChatRequest):
     try:
         top_k = request.top_k or _get_int_env("RAG_TOP_K", 5)
-        query_embedding = create_embedding(request.question)
-        chunks = rag_db.search_chunks(request.user_uuid, query_embedding, top_k)
-        require_retrieved_chunks(chunks)
-        messages = build_rag_messages(
+        answer, chunks = await run_in_threadpool(
+            _chat,
+            request.user_uuid,
             request.question,
-            chunks,
-            max_context_chars=_get_int_env("RAG_CONTEXT_MAX_CHARS", 3000),
+            top_k,
+            _get_int_env("RAG_CONTEXT_MAX_CHARS", 3000),
         )
-        answer = create_chat_completion(messages)
         return {"chat": answer, "sources": chunks}
     except Exception as exc:
         raise _http_error_from_exception(exc) from exc

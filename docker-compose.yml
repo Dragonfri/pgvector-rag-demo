@@ -7,8 +7,9 @@ services:
     environment:
       RAG_DB_HOST: rag-postgres
       RAG_DB_PORT: 5432
+      RAG_DB_PASSWORD: ${RAG_DB_PASSWORD:?RAG_DB_PASSWORD must be set and non-empty}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - rag_assets_data:/app/data/rag-assets
     depends_on:
@@ -20,9 +21,9 @@ services:
     environment:
       POSTGRES_DB: ${RAG_DB_NAME:-rag_demo}
       POSTGRES_USER: ${RAG_DB_USER:-rag_demo}
-      POSTGRES_PASSWORD: ${RAG_DB_PASSWORD:-rag_demo_password}
+      POSTGRES_PASSWORD: ${RAG_DB_PASSWORD:?RAG_DB_PASSWORD must be set and non-empty}
     ports:
-      - "${RAG_DB_PORT:-15432}:5432"
+      - "127.0.0.1:${RAG_DB_PORT:-15432}:5432"
     volumes:
       - rag_postgres_data:/var/lib/postgresql/data
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro

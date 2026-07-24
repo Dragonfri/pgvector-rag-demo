@@ -1,5 +1,6 @@
 import os
 from typing import Any
+from urllib.parse import urlparse
 
 try:
     from openai import OpenAI
@@ -8,7 +9,8 @@ except ModuleNotFoundError:
 
 
 def _is_openai_base_url(base_url: str) -> bool:
-    return "api.openai.com" in base_url.lower()
+    parsed = urlparse(base_url)
+    return parsed.scheme.lower() == "https" and parsed.hostname == "api.openai.com"
 
 
 def build_llm_client() -> Any:

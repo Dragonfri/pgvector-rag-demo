@@ -19,7 +19,7 @@
         -> OpenAI 또는 OpenAI 호환 LLM API
 ```
 
-`docker compose up -d --build`를 사용하면 `rag-api`와 `rag-postgres`를 함께 실행할 수 있다. 이 경우 `rag-api`는 Compose 네트워크에서 `rag-postgres:5432`로 DB에 연결한다. 로컬 FastAPI 실행에서는 `.env`의 기본값인 `RAG_DB_HOST=127.0.0.1`, `RAG_DB_PORT=15432`를 사용한다.
+`docker compose up -d --build`를 사용하면 `rag-api`와 `rag-postgres`를 함께 실행할 수 있다. 이 경우 `rag-api`는 Compose 네트워크에서 `rag-postgres:5432`로 DB에 연결한다. 로컬 FastAPI 실행에서는 `.env`의 기본값인 `RAG_DB_HOST=127.0.0.1`, `RAG_DB_PORT=15432`를 사용한다. Compose가 노출하는 API와 DB 포트는 기본적으로 `127.0.0.1`에만 바인딩한다.
 
 임베딩 생성과 LLM 답변 생성은 별도 API 호출이다. 임베딩 모델을 바꿔도 LLM 모델이 자동으로 바뀌지 않는다.
 
@@ -93,7 +93,7 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 - LLM 문맥은 `RAG_CONTEXT_MAX_CHARS=3000`으로 자른다. 이 한도 때문에 청크 중간이 잘릴 수 있다.
 - 시스템 프롬프트는 검색된 참고 문맥을 우선 사용하고, 문맥에 없는 내용은 추측하지 말며, 답변을 한국어로 간결하게 작성하도록 지시한다.
 
-`LLM_BASE_URL`이 OpenAI API 주소이면 `max_completion_tokens`를 사용하고, 다른 OpenAI 호환 서버에는 `max_tokens`를 사용한다.
+`LLM_BASE_URL`이 `https` 스킴과 정확히 `api.openai.com` 호스트를 모두 만족하면 `max_completion_tokens`를 사용한다. 그 밖의 OpenAI 호환 서버에는 `max_tokens`를 사용한다.
 
 ## 8. API
 
@@ -118,7 +118,7 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 | `RAG_DB_PORT` | `15432` | 로컬에서 Docker DB에 접속하는 포트 |
 | `RAG_DB_NAME` | `rag_demo` | DB 이름 |
 | `RAG_DB_USER` | `rag_demo` | DB 사용자 |
-| `RAG_DB_PASSWORD` | 변경 필요 | DB 비밀번호 |
+| `RAG_DB_PASSWORD` | 강력한 로컬 DB 비밀번호 입력 필요 | DB 비밀번호 |
 | `OPENAI_API_KEY` | 사용자 입력 | 임베딩 API 키, OpenAI LLM의 대체 API 키 |
 | `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | 임베딩 모델 |
 | `OPENAI_EMBEDDING_DIMENSIONS` | `1536` | 기대하는 임베딩 차원 |
@@ -133,13 +133,16 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 | `RAG_CONTEXT_MAX_CHARS` | `3000` | LLM 참고 문맥 최대 문자 수 |
 | `RAG_ASSET_DIR` | `data/rag-assets` | 추출 이미지 저장 위치 |
 
-OpenAI를 LLM으로 사용할 때 `LLM_API_KEY`가 비어 있으면 `OPENAI_API_KEY`를 대체 키로 사용한다. 다른 OpenAI 호환 LLM 서버는 `LLM_API_KEY`가 비어 있으면 클라이언트 초기화용 기본 키 `vllm`을 사용한다.
+`LLM_BASE_URL`이 `https://api.openai.com`의 정확한 호스트일 때만, OpenAI를 LLM으로 사용할 때 `LLM_API_KEY`가 비어 있으면 `OPENAI_API_KEY`를 대체 키로 사용한다. 다른 OpenAI 호환 LLM 서버는 `LLM_API_KEY`가 비어 있으면 클라이언트 초기화용 기본 키 `vllm`을 사용한다.
 
 API 키와 DB 비밀번호는 Git에 저장하지 않는다. `.env` 또는 현재 PowerShell 세션의 환경 변수로 주입한다.
+
+`RAG_DB_PASSWORD`는 PostgreSQL 볼륨의 첫 실행 전에 설정해야 한다. 이미 초기화된 로컬 DB는 환경 변수만 바꿔도 비밀번호가 변경되지 않으므로, 역할 비밀번호를 별도로 변경하거나 개발 데이터 삭제를 허용할 때만 새 볼륨을 만들어야 한다.
 
 ## 10. 보안과 운영 제약
 
 - `user_uuid`는 클라이언트가 직접 보내는 문자열이며 인증된 사용자 식별자가 아니다.
+- 이 프로젝트는 인증과 권한 검증이 없는 로컬 전용 데모다. API와 PostgreSQL 포트는 `127.0.0.1`에만 바인딩하며, 공개 네트워크에 노출하거나 운영 서비스로 사용하면 안 된다.
 - 문서 목록, 검색, 미리보기는 `user_uuid`를 이용하지만 인증이나 권한 검증은 하지 않는다.
 - 이미지 조회 경로는 현재 사용자 검증 없이 문서 UUID와 파일 이름으로 접근한다.
 - 파일 크기 제한, 악성 파일 검사, API rate limit, 업로드 중복 제거가 없다.
@@ -172,3 +175,11 @@ python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
 ```
 
 별도 PowerShell에서 `http://127.0.0.1:8000/demo/rag`를 열고 문서 업로드, 검색, 채팅, Markdown 미리보기를 확인한다. 전체 컨테이너 실행은 `docker compose up -d --build`, 테스트는 `python -m unittest discover -s tests -v`, 종료는 `docker compose down`을 사용한다.
+
+실제 PostgreSQL을 검증하는 opt-in 통합 테스트는 `docker compose up -d rag-postgres`로 DB를 실행한 뒤 `RAG_RUN_INTEGRATION=1` 상태에서 다음과 같이 실행한다. 테스트는 OpenAI를 호출하지 않고 결정적인 가짜 임베딩과 채팅 함수를 사용하며, 생성한 DB 행과 이미지 자산을 종료 전에 삭제한다.
+
+```powershell
+$env:RAG_RUN_INTEGRATION = "1"
+python -m unittest tests.test_rag_integration -v
+Remove-Item Env:RAG_RUN_INTEGRATION
+```

@@ -22,6 +22,10 @@ Copy-Item .env.example .env
 
 `.env`에 `OPENAI_API_KEY`와 사용할 LLM 설정을 입력합니다.
 
+## LLM 설정
+
+`LLM_BASE_URL`, `LLM_MODEL_NAME`, `LLM_API_KEY`, `LLM_MAX_TOKENS`, `LLM_TEMPERATURE`를 설정합니다. `LLM_BASE_URL`이 OpenAI 주소이면 비어 있는 `LLM_API_KEY`는 `OPENAI_API_KEY`로 대체합니다. 사용자 지정 OpenAI 호환 서버는 자체 `LLM_API_KEY`를 사용할 수 있습니다.
+
 ## 로컬 실행
 
 ```powershell

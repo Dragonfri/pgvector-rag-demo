@@ -10,7 +10,64 @@ from util.rag_pdf import (
 )
 
 
+def _pdf_with_scanned_and_text_pages() -> bytes:
+    import fitz
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (900, 300), color="white")
+    ImageDraw.Draw(image).text((24, 120), "Scanned page text", fill="black")
+    image_buffer = BytesIO()
+    image.save(image_buffer, format="PNG")
+
+    document = fitz.open()
+    scanned_page = document.new_page()
+    scanned_page.insert_image(fitz.Rect(72, 72, 522, 222), stream=image_buffer.getvalue())
+    text_page = document.new_page()
+    text_page.insert_text(
+        (72, 72),
+        "This PDF text layer contains enough characters to avoid OCR rendering. " * 2,
+    )
+    raw_bytes = document.tobytes()
+    document.close()
+    return raw_bytes
+
+
 class RagPdfTest(unittest.TestCase):
+    def test_extract_pdf_renders_only_low_text_pages_as_ocr_candidates(self):
+        raw_bytes = _pdf_with_scanned_and_text_pages()
+
+        conversion = extract_pdf(
+            "paper.pdf",
+            raw_bytes,
+            collect_ocr_candidates=True,
+            ocr_min_text_chars=80,
+            ocr_render_dpi=150,
+        )
+
+        self.assertEqual([candidate.page for candidate in conversion.ocr_candidates], [1])
+        self.assertTrue(conversion.ocr_candidates[0].image_png.startswith(b"\x89PNG"))
+        self.assertEqual(conversion.ocr_candidates[0].text_char_count, 0)
+        self.assertTrue(
+            any(element.page == 2 and element.source_type == "text" for element in conversion.elements)
+        )
+
+    def test_extract_pdf_skips_ocr_rendering_when_candidate_collection_is_disabled(self):
+        conversion = extract_pdf(
+            "paper.pdf",
+            _pdf_with_scanned_and_text_pages(),
+            collect_ocr_candidates=False,
+        )
+
+        self.assertEqual(conversion.ocr_candidates, ())
+
+    def test_extract_pdf_rejects_nonpositive_ocr_configuration(self):
+        raw_bytes = _pdf_with_scanned_and_text_pages()
+
+        with self.assertRaises(ValueError):
+            extract_pdf("paper.pdf", raw_bytes, ocr_min_text_chars=0)
+        with self.assertRaises(ValueError):
+            extract_pdf("paper.pdf", raw_bytes, ocr_render_dpi=0)
+
     def test_extract_pdf_returns_embedded_image_asset_and_markdown_reference(self):
         import fitz
         from PIL import Image

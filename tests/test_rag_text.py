@@ -20,7 +20,14 @@ class RagTextTest(unittest.TestCase):
         with patch("util.rag_text.extract_pdf", return_value=conversion) as converter:
             text = extract_text("sample.pdf", "application/pdf", b"%PDF-1.7")
 
-        converter.assert_called_once_with("sample.pdf", b"%PDF-1.7", asset_url_prefix="rag-assets")
+        converter.assert_called_once_with(
+            "sample.pdf",
+            b"%PDF-1.7",
+            asset_url_prefix="rag-assets",
+            collect_ocr_candidates=True,
+            ocr_min_text_chars=80,
+            ocr_render_dpi=150,
+        )
         self.assertEqual(text, "# sample.pdf\n\nPDF 본문")
 
     def test_extract_document_returns_pdf_assets(self):
@@ -47,15 +54,51 @@ class RagTextTest(unittest.TestCase):
             "sample.pdf",
             b"%PDF-1.7",
             asset_url_prefix="/rags/documents/document-1/assets",
+            collect_ocr_candidates=True,
+            ocr_min_text_chars=80,
+            ocr_render_dpi=150,
         )
         self.assertEqual(extracted.text, "# sample.pdf\n\nPDF 본문")
         self.assertEqual(extracted.assets, (asset,))
+        self.assertIs(extracted.pdf_conversion, conversion)
+
+    def test_extract_document_for_pdf_preserves_conversion_markdown(self):
+        conversion = PdfConversion(markdown="# sample.pdf\n\nPDF content", assets=())
+
+        with patch("util.rag_text.extract_pdf", return_value=conversion):
+            extracted = extract_document("sample.pdf", "application/pdf", b"%PDF-1.7")
+
+        self.assertIs(extracted.pdf_conversion, conversion)
+        self.assertEqual(extracted.text, conversion.markdown)
+
+    def test_extract_document_passes_pdf_ocr_configuration_to_converter(self):
+        conversion = PdfConversion(markdown="# sample.pdf\n\nPDF content", assets=())
+
+        with patch("util.rag_text.extract_pdf", return_value=conversion) as converter:
+            extract_document(
+                "sample.pdf",
+                "application/pdf",
+                b"%PDF-1.7",
+                pdf_collect_ocr_candidates=False,
+                pdf_ocr_min_text_chars=120,
+                pdf_ocr_render_dpi=200,
+            )
+
+        converter.assert_called_once_with(
+            "sample.pdf",
+            b"%PDF-1.7",
+            asset_url_prefix="rag-assets",
+            collect_ocr_candidates=False,
+            ocr_min_text_chars=120,
+            ocr_render_dpi=200,
+        )
 
     def test_extract_document_returns_no_assets_for_text(self):
         extracted = extract_document("sample.txt", "text/plain", b"hello rag")
 
         self.assertEqual(extracted.text, "hello rag")
         self.assertEqual(extracted.assets, ())
+        self.assertIsNone(extracted.pdf_conversion)
 
     def test_split_text_uses_overlap(self):
         chunks = split_text("abcdefghij", chunk_size=4, overlap=1)

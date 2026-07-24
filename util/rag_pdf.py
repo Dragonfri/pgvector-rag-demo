@@ -27,9 +27,19 @@ class PdfAsset:
 
 
 @dataclass(frozen=True)
+class PdfOcrCandidate:
+    page: int
+    image_png: bytes
+    text_char_count: int
+
+
+@dataclass(frozen=True)
 class PdfConversion:
-    markdown: str
-    assets: tuple[PdfAsset, ...]
+    filename: str = ""
+    markdown: str = ""
+    assets: tuple[PdfAsset, ...] = ()
+    elements: tuple[PdfElement, ...] = ()
+    ocr_candidates: tuple[PdfOcrCandidate, ...] = ()
 
 
 _STRUCTURAL_LINE_PATTERN = re.compile(
@@ -197,7 +207,11 @@ def render_pdf_markdown(filename: str, elements: Iterable[PdfElement]) -> str:
 def _extract_text_and_image_elements(
     raw_bytes: bytes,
     asset_url_prefix: str,
-) -> tuple[list[PdfElement], list[PdfAsset]]:
+    *,
+    collect_ocr_candidates: bool,
+    ocr_min_text_chars: int,
+    ocr_render_dpi: int,
+) -> tuple[list[PdfElement], list[PdfAsset], list[PdfOcrCandidate]]:
     try:
         import fitz
     except ModuleNotFoundError as exc:
@@ -205,12 +219,23 @@ def _extract_text_and_image_elements(
 
     elements: list[PdfElement] = []
     assets: list[PdfAsset] = []
+    ocr_candidates: list[PdfOcrCandidate] = []
     normalized_asset_url_prefix = asset_url_prefix.rstrip("/")
     with fitz.open(stream=raw_bytes, filetype="pdf") as document:
         for page_index, page in enumerate(document, start=1):
             text = normalize_pdf_text(page.get_text("text"))
             if text:
                 elements.append(PdfElement(page=page_index, source_type="text", content=text))
+            if collect_ocr_candidates and len(text) < ocr_min_text_chars:
+                scale = ocr_render_dpi / 72
+                pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                ocr_candidates.append(
+                    PdfOcrCandidate(
+                        page=page_index,
+                        image_png=pixmap.tobytes("png"),
+                        text_char_count=len(text),
+                    )
+                )
 
             for image_index, image in enumerate(page.get_images(full=True), start=1):
                 extracted = document.extract_image(image[0])
@@ -250,7 +275,7 @@ def _extract_text_and_image_elements(
                     )
                 )
 
-    return elements, assets
+    return elements, assets, ocr_candidates
 
 
 def _extract_table_elements(raw_bytes: bytes) -> list[PdfElement]:
@@ -280,11 +305,26 @@ def extract_pdf(
     filename: str,
     raw_bytes: bytes,
     asset_url_prefix: str = "rag-assets",
+    *,
+    collect_ocr_candidates: bool = True,
+    ocr_min_text_chars: int = 80,
+    ocr_render_dpi: int = 150,
 ) -> PdfConversion:
     if not raw_bytes.startswith(b"%PDF"):
         raise ValueError("PDF 파일 형식이 올바르지 않습니다.")
 
-    elements, assets = _extract_text_and_image_elements(raw_bytes, asset_url_prefix)
+    if ocr_min_text_chars <= 0:
+        raise ValueError("ocr_min_text_chars must be positive")
+    if ocr_render_dpi <= 0:
+        raise ValueError("ocr_render_dpi must be positive")
+
+    elements, assets, ocr_candidates = _extract_text_and_image_elements(
+        raw_bytes,
+        asset_url_prefix,
+        collect_ocr_candidates=collect_ocr_candidates,
+        ocr_min_text_chars=ocr_min_text_chars,
+        ocr_render_dpi=ocr_render_dpi,
+    )
     elements.extend(_extract_table_elements(raw_bytes))
     elements.sort(
         key=lambda element: (
@@ -293,9 +333,13 @@ def extract_pdf(
             element.image_index or 0,
         )
     )
+    sorted_elements = tuple(elements)
     return PdfConversion(
-        markdown=render_pdf_markdown(filename, elements),
+        filename=filename,
+        markdown=render_pdf_markdown(filename, sorted_elements),
         assets=tuple(assets),
+        elements=sorted_elements,
+        ocr_candidates=tuple(ocr_candidates),
     )
 
 

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from util.rag_pdf import PdfAsset, extract_pdf
+from util.rag_pdf import PdfAsset, PdfConversion, extract_pdf
 
 SUPPORTED_SUFFIXES = {".txt", ".md", ".pdf"}
 SUPPORTED_CONTENT_TYPES = {"text/plain", "text/markdown", "text/x-markdown", "application/pdf"}
@@ -11,6 +11,7 @@ SUPPORTED_CONTENT_TYPES = {"text/plain", "text/markdown", "text/x-markdown", "ap
 class ExtractedDocument:
     text: str
     assets: tuple[PdfAsset, ...]
+    pdf_conversion: PdfConversion | None = None
 
 
 def extract_document(
@@ -19,6 +20,9 @@ def extract_document(
     raw_bytes: bytes,
     *,
     asset_url_prefix: str = "rag-assets",
+    pdf_collect_ocr_candidates: bool = True,
+    pdf_ocr_min_text_chars: int = 80,
+    pdf_ocr_render_dpi: int = 150,
 ) -> ExtractedDocument:
     suffix = Path(filename or "").suffix.lower()
     normalized_content_type = (content_type or "").split(";")[0].strip().lower()
@@ -28,8 +32,19 @@ def extract_document(
         raise ValueError("지원하지 않는 파일 형식입니다. .txt, .md, .pdf 파일만 지원합니다.")
 
     if suffix == ".pdf":
-        conversion = extract_pdf(filename, raw_bytes, asset_url_prefix=asset_url_prefix)
-        return ExtractedDocument(text=conversion.markdown, assets=conversion.assets)
+        conversion = extract_pdf(
+            filename,
+            raw_bytes,
+            asset_url_prefix=asset_url_prefix,
+            collect_ocr_candidates=pdf_collect_ocr_candidates,
+            ocr_min_text_chars=pdf_ocr_min_text_chars,
+            ocr_render_dpi=pdf_ocr_render_dpi,
+        )
+        return ExtractedDocument(
+            text=conversion.markdown,
+            assets=conversion.assets,
+            pdf_conversion=conversion,
+        )
 
     try:
         text = raw_bytes.decode("utf-8-sig")

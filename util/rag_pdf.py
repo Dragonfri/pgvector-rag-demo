@@ -66,7 +66,7 @@ _IMAGE_CONTENT_TYPES = {
     "png": "image/png",
     "tiff": "image/tiff",
 }
-_ELEMENT_ORDER = {"text": 0, "table": 1, "figure": 2}
+_ELEMENT_ORDER = {"text": 0, "ocr": 1, "table": 2, "figure": 3, "vision": 4}
 
 
 def _is_fence(line: str) -> bool:
@@ -185,6 +185,32 @@ def render_pdf_markdown(filename: str, elements: Iterable[PdfElement]) -> str:
     for element in elements:
         content = normalize_pdf_text(element.content)
         if not content:
+            continue
+
+        if element.source_type == "ocr":
+            blocks.extend(
+                [
+                    f"<!-- source_type=ocr; page={element.page} -->",
+                    content,
+                    "",
+                ]
+            )
+            continue
+
+        if element.source_type == "vision":
+            image_index = element.image_index or 0
+            kind = element.section or "other"
+            blocks.extend(
+                [
+                    f"### Figure {image_index} 분석",
+                    (
+                        f"<!-- source_type=vision; page={element.page}; "
+                        f"image_index={image_index}; kind={kind} -->"
+                    ),
+                    content,
+                    "",
+                ]
+            )
             continue
 
         section = element.section or "unknown"

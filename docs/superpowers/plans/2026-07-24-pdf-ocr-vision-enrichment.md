@@ -56,8 +56,8 @@
 - Produces: `PdfOcrCandidate(page: int, image_png: bytes, text_char_count: int)`.
 - Produces: `PdfConversion(filename, markdown, assets, elements, ocr_candidates)`.
 - Produces: `ExtractedDocument(text, assets, pdf_conversion)`.
-- `extract_pdf(..., ocr_min_text_chars: int = 80, ocr_render_dpi: int = 150) -> PdfConversion`.
-- `extract_document(..., pdf_ocr_min_text_chars: int = 80, pdf_ocr_render_dpi: int = 150) -> ExtractedDocument`.
+- `extract_pdf(..., collect_ocr_candidates: bool = True, ocr_min_text_chars: int = 80, ocr_render_dpi: int = 150) -> PdfConversion`.
+- `extract_document(..., pdf_collect_ocr_candidates: bool = True, pdf_ocr_min_text_chars: int = 80, pdf_ocr_render_dpi: int = 150) -> ExtractedDocument`.
 
 - [ ] **Step 1: Add failing tests for OCR candidate selection**
 
@@ -70,6 +70,7 @@ def test_extract_pdf_renders_only_low_text_pages_as_ocr_candidates(self):
     conversion = extract_pdf(
         "paper.pdf",
         raw_bytes,
+        collect_ocr_candidates=True,
         ocr_min_text_chars=80,
         ocr_render_dpi=150,
     )
@@ -118,7 +119,7 @@ class PdfConversion:
     ocr_candidates: tuple[PdfOcrCandidate, ...] = ()
 ```
 
-While the `fitz.Document` is open, calculate `len(normalize_pdf_text(page.get_text("text")))`. For values below `ocr_min_text_chars`, render with:
+While the `fitz.Document` is open, calculate `len(normalize_pdf_text(page.get_text("text")))`. Only when `collect_ocr_candidates` is true, render values below `ocr_min_text_chars` with:
 
 ```python
 scale = ocr_render_dpi / 72
@@ -131,6 +132,8 @@ candidate = PdfOcrCandidate(
 ```
 
 Reject nonpositive `ocr_min_text_chars` or `ocr_render_dpi` with `ValueError`. Store the final sorted elements in the conversion and use the same tuple to render Markdown.
+
+Add a test calling `extract_pdf(..., collect_ocr_candidates=False)` and assert `ocr_candidates == ()` even for a scanned page. This prevents disabled OCR from spending CPU and memory on page rasterization.
 
 Update `ExtractedDocument`:
 
@@ -329,6 +332,7 @@ git commit -m "feat: add OpenAI Vision analyzer"
 **Files:**
 - Create: `util/rag_ingestion.py`
 - Create: `tests/test_rag_ingestion.py`
+- Modify: `util/rag_pdf.py`
 - Modify: `requirements.txt`
 
 **Interfaces:**
@@ -459,7 +463,7 @@ Add `Pillow==12.3.0` to `requirements.txt`.
 `extract_and_enrich_document` must:
 
 1. load config;
-2. call `extract_document` with PDF OCR thresholds;
+2. call `extract_document` with `pdf_collect_ocr_candidates=config.ocr_enabled` and the PDF OCR thresholds;
 3. return an empty summary immediately for TXT/Markdown;
 4. construct the analyzer only if at least one selected OCR or Vision target exists;
 5. process OCR candidates first, then figures;
@@ -745,7 +749,7 @@ Expected: failure because the new keys and documentation do not exist.
 
 Append the exact defaults from Step 1 to `.env.example`. Explain in README that:
 
-- ordinary text PDFs incur no Vision call;
+- text-only PDFs with sufficient extracted text and no selected images incur no OCR or Vision call;
 - scanned candidates and selected images incur API usage;
 - `RAG_OCR_ENABLED=false` and `RAG_VISION_ENABLED=false` independently disable features;
 - partial failures appear in the UI summary;

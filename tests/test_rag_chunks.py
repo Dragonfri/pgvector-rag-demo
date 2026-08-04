@@ -34,6 +34,85 @@ class RagChunksTest(unittest.TestCase):
 
         self.assertEqual([draft.content for draft in drafts], ["One. Two."])
 
+    def test_text_chunks_reject_sentence_overlap_above_one(self):
+        document = EnrichedDocument(
+            text="One. Two.",
+            assets=(),
+            processing=ProcessingSummary(),
+        )
+
+        with self.assertRaisesRegex(ValueError, "sentence_overlap"):
+            build_chunk_drafts(document, chunk_size=8, sentence_overlap=2)
+
+    def test_text_chunks_split_after_closing_quotes(self):
+        drafts = build_chunk_drafts(
+            EnrichedDocument(
+                text='He said "Done." Next.',
+                assets=(),
+                processing=ProcessingSummary(),
+            ),
+            chunk_size=1,
+            sentence_overlap=0,
+        )
+
+        self.assertEqual(
+            [draft.content for draft in drafts],
+            ['He said "Done."', "Next."],
+        )
+
+    def test_text_chunks_split_at_korean_chinese_and_japanese_endings(self):
+        drafts = build_chunk_drafts(
+            EnrichedDocument(
+                text="한국어 문장입니다. 다음입니다。中文结束！下一句？日本語です。次です！",
+                assets=(),
+                processing=ProcessingSummary(),
+            ),
+            chunk_size=1,
+            sentence_overlap=0,
+        )
+
+        self.assertEqual(
+            [draft.content for draft in drafts],
+            ["한국어 문장입니다.", "다음입니다。", "中文结束！", "下一句？", "日本語です。", "次です！"],
+        )
+
+    def test_figure_without_vision_or_page_text_uses_searchable_fallback(self):
+        asset = PdfAsset(
+            filename="page-0004-image-001.png",
+            content_type="image/png",
+            content=b"image",
+            page=4,
+            image_index=1,
+            width=200,
+            height=200,
+        )
+        document = EnrichedDocument(
+            text="# paper.pdf",
+            assets=(asset,),
+            processing=ProcessingSummary(),
+            elements=(
+                PdfElement(
+                    page=4,
+                    source_type="figure",
+                    content="![Figure 1 on page 4](/rags/documents/page-0004-image-001.png)",
+                    caption="Figure 1 on page 4",
+                    image_index=1,
+                ),
+                PdfElement(
+                    page=4,
+                    source_type="vision",
+                    content="",
+                    image_index=1,
+                ),
+            ),
+        )
+
+        figure = build_chunk_drafts(document, chunk_size=80)[0]
+
+        self.assertEqual(figure.content, "![Figure 1 on page 4](/rags/documents/page-0004-image-001.png)\n\nFigure asset on page 4, image 1.")
+        self.assertEqual(figure.embedding_text, "Figure asset on page 4, image 1.")
+        self.assertEqual(figure.asset_filename, asset.filename)
+
     def test_pdf_chunks_keep_table_rows_and_join_figure_with_vision(self):
         table_header = "| System | Result |\n| --- | --- |"
         table_rows = (

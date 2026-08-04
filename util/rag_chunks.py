@@ -7,7 +7,9 @@ from util.rag_pdf import PdfElement
 
 ALLOWED_CHUNK_TYPES = {"text", "table", "ocr", "figure"}
 
-_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+")
+_SENTENCE_PATTERN = re.compile(
+    r".+?(?:[.!?][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*(?=\s|$)|[\u3002\uFF01\uFF1F][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*|$)"
+)
 _SOURCE_METADATA = re.compile(r"<!--.*?-->", re.DOTALL)
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
 _GENERIC_FIGURE_CAPTION = re.compile(r"^Figure \d+ on page \d+$")
@@ -30,8 +32,8 @@ def build_chunk_drafts(
 ) -> tuple[RagChunkDraft, ...]:
     if chunk_size <= 0:
         raise ValueError("chunk_size는 1 이상이어야 합니다.")
-    if sentence_overlap < 0:
-        raise ValueError("sentence_overlap은 0 이상이어야 합니다.")
+    if sentence_overlap not in {0, 1}:
+        raise ValueError("sentence_overlap은 0 또는 1이어야 합니다.")
     if not document.elements:
         return tuple(_build_text_drafts(document.text, chunk_size, sentence_overlap))
     return tuple(_build_pdf_drafts(document, chunk_size, sentence_overlap))
@@ -45,7 +47,7 @@ def _build_text_drafts(
     chunk_type: str = "text",
     page: int | None = None,
 ) -> list[RagChunkDraft]:
-    sentences = [sentence.strip() for sentence in _SENTENCE_BOUNDARY.split(text.strip()) if sentence.strip()]
+    sentences = [sentence.strip() for sentence in _SENTENCE_PATTERN.findall(text.strip()) if sentence.strip()]
     if not sentences:
         return []
 
@@ -120,10 +122,15 @@ def _build_pdf_drafts(
         if figure and figure.caption and not _GENERIC_FIGURE_CAPTION.fullmatch(figure.caption.strip()):
             embedding_parts.append(figure.caption)
         embedding_parts.extend(content_parts)
+        embedding_text = _embedding_text("\n\n".join(embedding_parts))
+        if not embedding_text:
+            fallback = f"Figure asset on page {page}, image {image_index or 0}."
+            content = "\n\n".join((content, fallback))
+            embedding_text = fallback
         drafts.append(
             RagChunkDraft(
                 content=content,
-                embedding_text=_embedding_text("\n\n".join(embedding_parts)),
+                embedding_text=embedding_text,
                 chunk_type="figure",
                 page=page,
                 image_index=image_index,

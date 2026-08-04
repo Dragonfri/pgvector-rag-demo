@@ -36,6 +36,8 @@ def load_retrieved_images(
     max_images: int,
     max_side: int,
 ) -> tuple[RagImageInput, ...]:
+    if max_side <= 0:
+        raise ValueError("max_side must be positive.")
     if max_images <= 0:
         return ()
 

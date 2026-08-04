@@ -113,6 +113,17 @@ class RagRetrievalTest(unittest.TestCase):
         self.assertEqual(get_asset_path.call_count, 3)
         self.assertEqual(prepare.call_count, 3)
 
+    def test_load_retrieved_images_rejects_nonpositive_max_side_before_selection(self):
+        cases = (
+            ([], 1),
+            ([], 0),
+        )
+
+        for chunks, max_images in cases:
+            with self.subTest(chunks=chunks, max_images=max_images):
+                with self.assertRaises(ValueError):
+                    load_retrieved_images(chunks, max_images=max_images, max_side=0)
+
 
 class _AssetPath:
     def __init__(self, content: bytes):

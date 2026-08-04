@@ -94,6 +94,114 @@ class RagDbTest(unittest.TestCase):
         self.assertEqual(result["document_id"], document_id)
         self.assertEqual(connection.cursor_instance.calls[0][1][0], document_id)
 
+    def test_insert_document_stores_structured_chunk_fields(self):
+        class FakeCursor:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, query, params):
+                self.calls.append((query, params))
+
+            def close(self):
+                pass
+
+        class FakeConnection:
+            def __init__(self):
+                self.cursor_instance = FakeCursor()
+
+            def cursor(self):
+                return self.cursor_instance
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        connection = FakeConnection()
+        with patch("db.rag.get_rag_db_connection", return_value=connection):
+            insert_document(
+                user_uuid="user-1",
+                title="Test",
+                filename=None,
+                content_type=None,
+                converted_markdown="chunk",
+                chunks=[
+                    {
+                        "content": "chunk",
+                        "embedding_text": "description of image",
+                        "chunk_type": "image",
+                        "page": 3,
+                        "image_index": 2,
+                        "asset_filename": "figure-2.png",
+                        "embedding": [0.0] * 1536,
+                    }
+                ],
+            )
+
+        chunk_insert_query, chunk_insert_params = connection.cursor_instance.calls[1]
+        normalized_query = " ".join(chunk_insert_query.split())
+        self.assertIn(
+            "content, embedding_text, chunk_type, page, image_index, asset_filename, embedding",
+            normalized_query,
+        )
+        self.assertEqual(
+            chunk_insert_params[3:8],
+            ("chunk", "description of image", "image", 3, 2),
+        )
+        self.assertEqual(chunk_insert_params[8], "figure-2.png")
+
+    def test_insert_document_uses_legacy_defaults_for_missing_structured_chunk_fields(self):
+        class FakeCursor:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, query, params):
+                self.calls.append((query, params))
+
+            def close(self):
+                pass
+
+        class FakeConnection:
+            def __init__(self):
+                self.cursor_instance = FakeCursor()
+
+            def cursor(self):
+                return self.cursor_instance
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        connection = FakeConnection()
+        with patch("db.rag.get_rag_db_connection", return_value=connection):
+            insert_document(
+                user_uuid="user-1",
+                title="Test",
+                filename=None,
+                content_type=None,
+                converted_markdown="chunk",
+                chunks=[{"content": "chunk", "embedding": [0.0] * 1536}],
+            )
+
+        _, chunk_insert_params = connection.cursor_instance.calls[1]
+        self.assertEqual(chunk_insert_params[3:8], ("chunk", "chunk", "text", None, None))
+
+    def test_build_search_chunks_query_returns_structured_chunk_fields(self):
+        query = build_search_chunks_query()
+
+        for column in ("embedding_text", "chunk_type", "page", "image_index", "asset_filename"):
+            with self.subTest(column=column):
+                self.assertIn(f"c.{column}", query)
+
     def test_vector_to_pgvector_literal(self):
         self.assertEqual(vector_to_pgvector_literal([0.1, -2.0, 3.25]), "[0.1,-2,3.25]")
 

@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS rag_chunks (
     document_id uuid NOT NULL REFERENCES rag_documents(id) ON DELETE CASCADE,
     chunk_index integer NOT NULL,
     content text NOT NULL,
+    embedding_text text,
+    chunk_type text NOT NULL DEFAULT 'text',
+    page integer,
+    image_index integer,
+    asset_filename text,
     embedding vector(1536) NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );

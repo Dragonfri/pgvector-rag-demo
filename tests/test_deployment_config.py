@@ -6,6 +6,23 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class DeploymentConfigTest(unittest.TestCase):
+    def test_rag_chunk_schema_defines_structured_metadata_columns(self):
+        expected_columns = (
+            "embedding_text text",
+            "chunk_type text NOT NULL DEFAULT 'text'",
+            "page integer",
+            "image_index integer",
+            "asset_filename text",
+        )
+
+        for sql_filename in ("001_rag.sql", "002_structured_chunks.sql"):
+            with self.subTest(sql_filename=sql_filename):
+                schema = (
+                    PROJECT_ROOT / "docker" / "postgres" / "init" / sql_filename
+                ).read_text(encoding="utf-8")
+                for column in expected_columns:
+                    self.assertIn(column, schema)
+
     def test_compose_binds_services_to_loopback_and_requires_database_password(self):
         compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 

@@ -75,14 +75,22 @@ def insert_document(
         for index, chunk in enumerate(chunks):
             cursor.execute(
                 """
-                INSERT INTO rag_chunks (id, document_id, chunk_index, content, embedding)
-                VALUES (%s, %s, %s, %s, %s::vector)
+                INSERT INTO rag_chunks (
+                    id, document_id, chunk_index, content, embedding_text, chunk_type,
+                    page, image_index, asset_filename, embedding
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
                 """,
                 (
                     str(uuid.uuid4()),
                     document_id,
                     index,
                     chunk["content"],
+                    chunk.get("embedding_text", chunk["content"]),
+                    chunk.get("chunk_type", "text"),
+                    chunk.get("page"),
+                    chunk.get("image_index"),
+                    chunk.get("asset_filename"),
                     vector_to_pgvector_literal(chunk["embedding"]),
                 ),
             )
@@ -197,6 +205,11 @@ def build_search_chunks_query() -> str:
                d.title AS document_title,
                c.chunk_index,
                c.content,
+               c.embedding_text,
+               c.chunk_type,
+               c.page,
+               c.image_index,
+               c.asset_filename,
                1 - (c.embedding <=> %s::vector) AS similarity
         FROM rag_chunks c
         JOIN rag_documents d ON d.id = c.document_id

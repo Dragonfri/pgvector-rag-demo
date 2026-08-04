@@ -104,7 +104,7 @@ class RagPdfTest(unittest.TestCase):
             "![Figure 1 on page 1](/rags/documents/document-1/assets/page-0001-image-001.png)",
             conversion.markdown,
         )
-        self.assertIn("OCR 및 Vision 설명은 아직 생성되지 않았습니다.", conversion.markdown)
+        self.assertNotIn("OCR 및 Vision 설명은 아직 생성되지 않았습니다.", conversion.markdown)
 
     def test_normalize_pdf_text_merges_wrapped_body_lines(self):
         text = (

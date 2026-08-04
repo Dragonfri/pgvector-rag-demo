@@ -292,10 +292,7 @@ def _extract_text_and_image_elements(
                     PdfElement(
                         page=page_index,
                         source_type="figure",
-                        content=(
-                            f"![Figure {image_index} on page {page_index}]({asset_url})\n\n"
-                            "OCR 및 Vision 설명은 아직 생성되지 않았습니다."
-                        ),
+                        content=f"![Figure {image_index} on page {page_index}]({asset_url})",
                         caption=f"Figure {image_index} on page {page_index}",
                         image_index=image_index,
                     )

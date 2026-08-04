@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from util.rag_retrieval import deduplicate_chunks
+from util.rag_retrieval import deduplicate_chunks, load_retrieved_images
 
 
 class RagRetrievalTest(unittest.TestCase):
@@ -43,6 +44,88 @@ class RagRetrievalTest(unittest.TestCase):
         result = deduplicate_chunks(chunks, limit=3)
 
         self.assertEqual(result, [chunks[0], chunks[2]])
+
+    def test_load_retrieved_images_keeps_rank_order_and_skips_unusable_assets(self):
+        first_content = b"first-image"
+        duplicate_content = b"duplicate-image"
+        chunks = [
+            {
+                "chunk_type": "figure",
+                "document_id": "12345678-1234-5678-1234-567812345678",
+                "page": 2,
+                "image_index": 1,
+                "asset_filename": "first.png",
+            },
+            {"chunk_type": "text", "content": "Supporting text"},
+            {
+                "chunk_type": "figure",
+                "document_id": "12345678-1234-5678-1234-567812345678",
+                "page": 2,
+                "image_index": 1,
+                "asset_filename": "first-caption.png",
+            },
+            {
+                "chunk_type": "figure",
+                "document_id": "not-a-uuid",
+                "page": 3,
+                "image_index": 1,
+                "asset_filename": "invalid.png",
+            },
+            {
+                "chunk_type": "figure",
+                "document_id": "87654321-4321-8765-4321-876543218765",
+                "page": 4,
+                "image_index": 1,
+                "asset_filename": "broken.png",
+            },
+            {
+                "chunk_type": "figure",
+                "document_id": "87654321-4321-8765-4321-876543218765",
+                "page": 5,
+                "image_index": 1,
+                "asset_filename": "second.png",
+            },
+        ]
+
+        with patch("util.rag_retrieval.get_document_asset_path") as get_asset_path, patch(
+            "util.rag_retrieval.prepare_image_for_model"
+        ) as prepare:
+            get_asset_path.side_effect = [
+                _AssetPath(first_content),
+                _AssetPath(b"not-an-image"),
+                _AssetPath(duplicate_content),
+            ]
+            prepare.side_effect = [
+                _prepared_image(first_content),
+                OSError("invalid image"),
+                _prepared_image(duplicate_content),
+            ]
+
+            result = load_retrieved_images(chunks, max_images=2, max_side=1024)
+
+        self.assertEqual(
+            [(image.label, image.source_number, image.content_type) for image in result],
+            [("IMG1", 1, "image/jpeg"), ("IMG2", 6, "image/jpeg")],
+        )
+        self.assertEqual([image.content for image in result], [first_content, duplicate_content])
+        self.assertNotIn(first_content.decode("ascii"), repr(result))
+        self.assertNotIn(duplicate_content.decode("ascii"), repr(result))
+        self.assertEqual(get_asset_path.call_count, 3)
+        self.assertEqual(prepare.call_count, 3)
+
+
+class _AssetPath:
+    def __init__(self, content: bytes):
+        self._content = content
+
+    def read_bytes(self) -> bytes:
+        return self._content
+
+
+def _prepared_image(content: bytes):
+    from util.rag_images import PreparedImage
+
+    return PreparedImage(content=content, content_type="image/jpeg")
 
 
 if __name__ == "__main__":

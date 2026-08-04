@@ -11,6 +11,7 @@ from util.rag_ingestion import (
     ProcessingSummary,
     extract_and_enrich_document,
 )
+from util.rag_images import PreparedImage
 from util.rag_pdf import PdfAsset, PdfConversion, PdfElement, PdfOcrCandidate
 from util.rag_text import ExtractedDocument
 from util.rag_vision import VisionError, VisionResult
@@ -378,6 +379,32 @@ class RagIngestionSelectionTest(unittest.TestCase):
 
 
 class RagIngestionOrchestrationTest(unittest.TestCase):
+    def test_passes_shared_prepared_image_to_vision_analyzer(self):
+        asset = _asset("figure.png", _image_bytes("red"), page=1, image_index=1)
+        extracted = _extracted_pdf(assets=(asset,), elements=(_figure(asset),))
+        analyzer = _FakeAnalyzer()
+        prepared = PreparedImage(b"prepared-image", "image/jpeg")
+
+        with patch.dict(
+            os.environ,
+            _environment(RAG_OCR_ENABLED="false"),
+            clear=True,
+        ), patch("util.rag_ingestion.extract_document", return_value=extracted), patch(
+            "util.rag_ingestion.prepare_image_for_model", return_value=prepared
+        ):
+            extract_and_enrich_document(
+                "paper.pdf",
+                "application/pdf",
+                b"%PDF fake",
+                "/assets",
+                analyzer=analyzer,
+            )
+
+        self.assertEqual(
+            analyzer.calls,
+            [("vision", 1, 1, b"prepared-image", "image/jpeg")],
+        )
+
     def test_forwards_ocr_configuration_and_skips_rendering_when_disabled(self):
         extracted = ExtractedDocument(text="plain text", assets=())
 

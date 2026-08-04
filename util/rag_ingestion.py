@@ -2,10 +2,7 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass, field
-from io import BytesIO
-
-from PIL import Image
-
+from util.rag_images import prepare_image_for_model
 from util.rag_pdf import (
     PdfAsset,
     PdfElement,
@@ -160,34 +157,6 @@ def _select_vision_assets(
     return selected
 
 
-def _has_transparency(image: Image.Image) -> bool:
-    return image.mode in {"LA", "PA", "RGBA"} or "transparency" in image.info
-
-
-def _prepare_image(asset: PdfAsset, max_side: int) -> tuple[bytes, str]:
-    with Image.open(BytesIO(asset.content)) as source:
-        source.load()
-        transparent = _has_transparency(source)
-        target_mode = "RGBA" if transparent else "RGB"
-        image = source if source.mode == target_mode else source.convert(target_mode)
-
-        longest_side = max(image.size)
-        if longest_side > max_side:
-            scale = max_side / longest_side
-            resized_size = (
-                max(1, round(image.width * scale)),
-                max(1, round(image.height * scale)),
-            )
-            image = image.resize(resized_size, resample=Image.Resampling.LANCZOS)
-
-        output = BytesIO()
-        if transparent:
-            image.save(output, format="PNG")
-            return output.getvalue(), "image/png"
-        image.save(output, format="JPEG", quality=90)
-        return output.getvalue(), "image/jpeg"
-
-
 def _formula_lines(formulas: tuple[str, ...]) -> list[str]:
     return [
         f"- 수식: ${formula.strip()}$"
@@ -293,13 +262,13 @@ def extract_and_enrich_document(
     if not fatal_error:
         for index, asset in enumerate(vision_assets):
             try:
-                prepared_bytes, prepared_content_type = _prepare_image(
-                    asset,
+                prepared_image = prepare_image_for_model(
+                    asset.content,
                     config.vision_max_image_side,
                 )
                 result = analyzer_instance.analyze_figure(
-                    prepared_bytes,
-                    prepared_content_type,
+                    prepared_image.content,
+                    prepared_image.content_type,
                     asset.page,
                     asset.image_index,
                 )

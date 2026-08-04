@@ -105,6 +105,7 @@ class EnrichedDocument:
     text: str
     assets: tuple[PdfAsset, ...]
     processing: ProcessingSummary
+    elements: tuple[PdfElement, ...] = ()
 
 
 def _select_ocr_candidates(
@@ -334,4 +335,4 @@ def extract_and_enrich_document(
         key=_element_sort_key,
     )
     markdown = render_pdf_markdown(conversion.filename or filename, elements)
-    return EnrichedDocument(markdown, extracted.assets, summary)
+    return EnrichedDocument(markdown, extracted.assets, summary, tuple(elements))

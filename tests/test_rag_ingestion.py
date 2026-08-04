@@ -582,6 +582,15 @@ class RagIngestionOrchestrationTest(unittest.TestCase):
 
         self.assertEqual(render.call_count, 1)
         self.assertIs(result.assets, extracted.assets)
+        self.assertEqual(
+            [(element.source_type, element.page, element.image_index) for element in result.elements],
+            [
+                ("text", 1, None),
+                ("ocr", 1, None),
+                ("figure", 2, 1),
+                ("vision", 2, 1),
+            ],
+        )
         self.assertIn("짧은 로컬 텍스트", result.text)
         self.assertIn("<!-- source_type=ocr; page=1 -->", result.text)
         self.assertIn("스캔 본문", result.text)

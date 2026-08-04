@@ -269,8 +269,60 @@ class RagRouterTest(unittest.TestCase):
         self.assertEqual(threadpool.await_args.args[0].__name__, "_search")
         self.assertEqual(response, {"chunks": chunks})
 
+    def test_search_uses_bounded_candidate_pool_before_deduplicating(self):
+        chunks = [
+            {
+                "document_id": "doc-1",
+                "page": 2,
+                "image_index": 1,
+                "content": "same figure",
+                "similarity": 0.91,
+            },
+            {
+                "document_id": "doc-1",
+                "page": 2,
+                "image_index": 1,
+                "content": "same figure with another result",
+                "similarity": 0.83,
+            },
+            {"content": "other evidence", "similarity": 0.8},
+        ]
+
+        with (
+            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
+            patch("routers.rags.rag_db.search_chunks", return_value=chunks) as search_chunks,
+        ):
+            result = rags._search("user-1", "question", 2)
+
+        search_chunks.assert_called_once_with("user-1", [0.0] * 1536, 15)
+        self.assertEqual(result, [chunks[0], chunks[2]])
+
+    def test_search_candidate_pool_is_capped_at_fifty(self):
+        with (
+            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
+            patch("routers.rags.rag_db.search_chunks", return_value=[]) as search_chunks,
+        ):
+            rags._search("user-1", "question", 20)
+
+        search_chunks.assert_called_once_with("user-1", [0.0] * 1536, 50)
+
     def test_chat_dispatches_embedding_search_and_llm_to_threadpool(self):
-        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
+        chunks = [
+            {
+                "chunk_id": "chunk-1",
+                "document_id": "doc-1",
+                "page": 2,
+                "image_index": 1,
+                "content": "matching evidence",
+            },
+            {
+                "chunk_id": "chunk-2",
+                "document_id": "doc-1",
+                "page": 2,
+                "image_index": 1,
+                "content": "duplicate matching evidence",
+            },
+        ]
         request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=1)
 
         with (
@@ -281,7 +333,7 @@ class RagRouterTest(unittest.TestCase):
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
             patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
+            patch("routers.rags.rag_db.search_chunks", return_value=chunks) as search_chunks,
             patch("routers.rags.build_rag_messages", return_value=[{"role": "user", "content": "question"}]),
             patch("routers.rags.create_chat_completion", return_value="answer") as chat_completion,
         ):
@@ -289,8 +341,9 @@ class RagRouterTest(unittest.TestCase):
 
         threadpool.assert_awaited_once()
         self.assertEqual(threadpool.await_args.args[0].__name__, "_chat")
+        search_chunks.assert_called_once_with("user-1", [0.0] * 1536, 15)
         chat_completion.assert_called_once()
-        self.assertEqual(response, {"chat": "answer", "sources": chunks})
+        self.assertEqual(response, {"chat": "answer", "sources": chunks[:1]})
 
 
 if __name__ == "__main__":

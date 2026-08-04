@@ -18,6 +18,7 @@ from util.rag_embeddings import create_embedding
 from util.rag_ingestion import extract_and_enrich_document
 from util.rag_llm import create_chat_completion
 from util.rag_prompt import build_rag_messages, require_retrieved_chunks
+from util.rag_retrieval import deduplicate_chunks
 
 
 router = APIRouter(
@@ -117,7 +118,8 @@ def _create_document(
 
 def _search(user_uuid: str, query: str, top_k: int) -> list[dict]:
     query_embedding = create_embedding(query)
-    return rag_db.search_chunks(user_uuid, query_embedding, top_k)
+    candidates = rag_db.search_chunks(user_uuid, query_embedding, _candidate_limit(top_k))
+    return deduplicate_chunks(candidates, top_k)
 
 
 def _chat(
@@ -127,10 +129,15 @@ def _chat(
     max_context_chars: int,
 ) -> tuple[str, list[dict]]:
     query_embedding = create_embedding(question)
-    chunks = rag_db.search_chunks(user_uuid, query_embedding, top_k)
+    candidates = rag_db.search_chunks(user_uuid, query_embedding, _candidate_limit(top_k))
+    chunks = deduplicate_chunks(candidates, top_k)
     require_retrieved_chunks(chunks)
     messages = build_rag_messages(question, chunks, max_context_chars=max_context_chars)
     return create_chat_completion(messages), chunks
+
+
+def _candidate_limit(top_k: int) -> int:
+    return max(15, min(50, top_k * 3))
 
 
 @router.get("/documents")

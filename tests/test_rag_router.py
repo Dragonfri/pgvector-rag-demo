@@ -9,6 +9,7 @@ from fastapi import HTTPException, UploadFile
 from starlette.datastructures import Headers
 
 from routers import rags
+from util.rag_chunks import RagChunkDraft
 from util.rag_ingestion import EnrichedDocument, ProcessingSummary
 from util.rag_pdf import PdfAsset
 
@@ -18,6 +19,54 @@ def _run_blocking_call_inline(function, *args, **kwargs):
 
 
 class RagRouterTest(unittest.TestCase):
+    def test_create_document_embeds_embedding_text_and_passes_structured_chunk_fields(self):
+        document_id = "12345678-1234-5678-1234-567812345678"
+        enriched = EnrichedDocument(
+            text="# paper.pdf\n\nclean body",
+            assets=(),
+            processing=ProcessingSummary(),
+        )
+        drafts = (
+            RagChunkDraft("clean body", "clean body", "text"),
+            RagChunkDraft(
+                "![chart](/assets/chart.png)",
+                "chart accuracy latency",
+                "figure",
+                page=2,
+                image_index=1,
+                asset_filename="page-0002-image-001.png",
+            ),
+        )
+
+        with (
+            patch("routers.rags.extract_and_enrich_document", return_value=enriched),
+            patch("routers.rags.build_chunk_drafts", return_value=drafts) as build_chunks,
+            patch("routers.rags.create_embedding", side_effect=[[0.0] * 1536, [1.0] * 1536]) as embedding,
+            patch("routers.rags.save_document_assets"),
+            patch("routers.rags.rag_db.insert_document", return_value={"document_id": document_id}) as insert_document,
+        ):
+            rags._create_document(
+                "user-1",
+                "Paper",
+                "paper.pdf",
+                "application/pdf",
+                b"pdf",
+                document_id,
+                1000,
+                1,
+            )
+
+        build_chunks.assert_called_once_with(enriched, chunk_size=1000, sentence_overlap=1)
+        self.assertEqual(
+            [call.args[0] for call in embedding.call_args_list],
+            ["clean body", "chart accuracy latency"],
+        )
+        self.assertEqual(insert_document.call_args.kwargs["chunks"][1]["chunk_type"], "figure")
+        self.assertEqual(
+            insert_document.call_args.kwargs["chunks"][1]["asset_filename"],
+            "page-0002-image-001.png",
+        )
+
     def test_documents_dispatches_database_listing_to_threadpool(self):
         expected_documents = [{"document_id": "document-1", "title": "Paper"}]
 
@@ -120,7 +169,10 @@ class RagRouterTest(unittest.TestCase):
                 return_value=enriched,
                 create=True,
             ) as extractor,
-            patch("routers.rags.split_text", return_value=["chunk"]),
+            patch(
+                "routers.rags.build_chunk_drafts",
+                return_value=(RagChunkDraft("chunk", "chunk", "text"),),
+            ),
             patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
             patch("routers.rags.save_document_assets") as save_assets,
             patch("routers.rags.rag_db.insert_document", return_value=db_result) as insert_document,
@@ -180,7 +232,10 @@ class RagRouterTest(unittest.TestCase):
                 return_value=enriched,
                 create=True,
             ),
-            patch("routers.rags.split_text", return_value=["chunk"]),
+            patch(
+                "routers.rags.build_chunk_drafts",
+                return_value=(RagChunkDraft("chunk", "chunk", "text"),),
+            ),
             patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
             patch("routers.rags.save_document_assets"),
             patch("routers.rags.delete_document_assets") as delete_assets,

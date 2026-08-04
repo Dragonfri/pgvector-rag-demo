@@ -13,11 +13,11 @@ from util.rag_assets import (
     get_document_asset_path,
     save_document_assets,
 )
+from util.rag_chunks import build_chunk_drafts
 from util.rag_embeddings import create_embedding
 from util.rag_ingestion import extract_and_enrich_document
 from util.rag_llm import create_chat_completion
 from util.rag_prompt import build_rag_messages, require_retrieved_chunks
-from util.rag_text import split_text
 
 
 router = APIRouter(
@@ -70,7 +70,7 @@ def _create_document(
     raw_bytes: bytes,
     document_id: str,
     chunk_size: int,
-    overlap: int,
+    sentence_overlap: int,
 ) -> tuple[dict, dict[str, object]]:
     enriched = extract_and_enrich_document(
         filename or "",
@@ -78,11 +78,26 @@ def _create_document(
         raw_bytes,
         asset_url_prefix=f"/rags/documents/{document_id}/assets",
     )
-    chunks = split_text(enriched.text, chunk_size=chunk_size, overlap=overlap)
-    if not chunks:
+    drafts = build_chunk_drafts(
+        enriched,
+        chunk_size=chunk_size,
+        sentence_overlap=sentence_overlap,
+    )
+    if not drafts:
         raise ValueError("저장할 청크가 없습니다.")
 
-    chunk_rows = [{"content": chunk, "embedding": create_embedding(chunk)} for chunk in chunks]
+    chunk_rows = [
+        {
+            "content": draft.content,
+            "embedding_text": draft.embedding_text,
+            "chunk_type": draft.chunk_type,
+            "page": draft.page,
+            "image_index": draft.image_index,
+            "asset_filename": draft.asset_filename,
+            "embedding": create_embedding(draft.embedding_text),
+        }
+        for draft in drafts
+    ]
     save_document_assets(document_id, enriched.assets)
     try:
         document = rag_db.insert_document(
@@ -170,7 +185,7 @@ async def create_document(
             raw_bytes,
             document_id,
             _get_int_env("RAG_CHUNK_SIZE", 1000),
-            _get_int_env("RAG_CHUNK_OVERLAP", 200),
+            _get_int_env("RAG_CHUNK_OVERLAP_SENTENCES", 1),
         )
         return {"document": document, "processing": processing}
     except Exception as exc:

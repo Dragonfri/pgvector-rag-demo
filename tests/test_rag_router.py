@@ -1,5 +1,6 @@
 import asyncio
 from io import BytesIO
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -12,6 +13,7 @@ from routers import rags
 from util.rag_chunks import RagChunkDraft
 from util.rag_ingestion import EnrichedDocument, ProcessingSummary
 from util.rag_pdf import PdfAsset
+from util.rag_retrieval import RagImageInput
 
 
 def _run_blocking_call_inline(function, *args, **kwargs):
@@ -344,6 +346,184 @@ class RagRouterTest(unittest.TestCase):
         search_chunks.assert_called_once_with("user-1", [0.0] * 1536, 15)
         chat_completion.assert_called_once()
         self.assertEqual(response, {"chat": "answer", "sources": chunks[:1]})
+
+
+    def test_chat_loads_images_from_deduplicated_chunks_when_enabled(self):
+        chunks = [
+            {
+                "chunk_id": "chunk-1",
+                "document_id": "doc-1",
+                "page": 2,
+                "image_index": 1,
+                "content": "first figure",
+                "similarity": 0.91,
+            },
+            {
+                "chunk_id": "chunk-2",
+                "document_id": "doc-1",
+                "page": 2,
+                "image_index": 1,
+                "content": "duplicate figure",
+                "similarity": 0.83,
+            },
+            {
+                "chunk_id": "chunk-3",
+                "content": "supporting text",
+                "similarity": 0.8,
+            },
+        ]
+        selected_chunks = [chunks[0], chunks[2]]
+        images = (
+            RagImageInput(
+                label="IMG1",
+                source_number=1,
+                content=b"png",
+                content_type="image/png",
+            ),
+        )
+
+        with (
+            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
+            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
+            patch("routers.rags.load_retrieved_images", return_value=images) as load_images,
+            patch("routers.rags.build_rag_messages", return_value=[{"role": "user", "content": "question"}]) as build_messages,
+            patch("routers.rags.create_chat_completion", return_value="answer"),
+        ):
+            answer, sources = rags._chat(
+                "user-1",
+                "question",
+                2,
+                3000,
+                attach_images=True,
+                max_images=3,
+                max_image_side=2048,
+            )
+
+        load_images.assert_called_once_with(selected_chunks, max_images=3, max_side=2048)
+        build_messages.assert_called_once_with(
+            "question",
+            selected_chunks,
+            max_context_chars=3000,
+            images=images,
+        )
+        self.assertEqual(answer, "answer")
+        self.assertEqual(sources, selected_chunks)
+        self.assertNotIn("cG5n", repr(sources))
+
+    def test_chat_skips_image_loader_when_attachment_is_disabled(self):
+        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
+
+        with (
+            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
+            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
+            patch("routers.rags.load_retrieved_images") as load_images,
+            patch("routers.rags.build_rag_messages", return_value=[{"role": "user", "content": "question"}]) as build_messages,
+            patch("routers.rags.create_chat_completion", return_value="answer"),
+        ):
+            rags._chat(
+                "user-1",
+                "question",
+                1,
+                3000,
+                attach_images=False,
+                max_images=3,
+                max_image_side=2048,
+            )
+
+        load_images.assert_not_called()
+        build_messages.assert_called_once_with(
+            "question",
+            chunks,
+            max_context_chars=3000,
+            images=(),
+        )
+
+    def test_chat_keeps_text_message_when_image_loader_returns_no_images(self):
+        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
+
+        with (
+            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
+            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
+            patch("routers.rags.load_retrieved_images", return_value=()) as load_images,
+            patch("routers.rags.create_chat_completion", return_value="answer") as completion,
+        ):
+            rags._chat(
+                "user-1",
+                "question",
+                1,
+                3000,
+                attach_images=True,
+                max_images=3,
+                max_image_side=2048,
+            )
+
+        load_images.assert_called_once_with(chunks, max_images=3, max_side=2048)
+        self.assertIsInstance(completion.call_args.args[0][1]["content"], str)
+
+    def test_rag_chat_passes_image_configuration_to_chat_worker(self):
+        request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=2)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "RAG_CHAT_ATTACH_IMAGES": "true",
+                    "RAG_CHAT_MAX_IMAGES": "2",
+                    "RAG_CHAT_MAX_IMAGE_SIDE": "1024",
+                },
+                clear=True,
+            ),
+            patch(
+                "routers.rags.run_in_threadpool",
+                new_callable=AsyncMock,
+                return_value=("answer", []),
+            ) as threadpool,
+        ):
+            response = asyncio.run(rags.rag_chat(request))
+
+        self.assertEqual(
+            threadpool.await_args.args,
+            (rags._chat, "user-1", "question", 2, 3000, True, 2, 1024),
+        )
+        self.assertEqual(response, {"chat": "answer", "sources": []})
+
+    def test_rag_chat_rejects_noncanonical_image_attachment_boolean(self):
+        request = rags.RagChatRequest(user_uuid="user-1", question="question")
+
+        with (
+            patch.dict(os.environ, {"RAG_CHAT_ATTACH_IMAGES": "True"}, clear=True),
+            patch(
+                "routers.rags.run_in_threadpool",
+                new_callable=AsyncMock,
+                return_value=("answer", []),
+            ),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(rags.rag_chat(request))
+
+        self.assertEqual(ctx.exception.status_code, 500)
+
+    def test_rag_chat_rejects_nonpositive_image_limits(self):
+        request = rags.RagChatRequest(user_uuid="user-1", question="question")
+
+        for setting in ("RAG_CHAT_MAX_IMAGES", "RAG_CHAT_MAX_IMAGE_SIDE"):
+            with self.subTest(setting=setting):
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"RAG_CHAT_ATTACH_IMAGES": "true", setting: "0"},
+                        clear=True,
+                    ),
+                    patch(
+                        "routers.rags.run_in_threadpool",
+                        new_callable=AsyncMock,
+                        return_value=("answer", []),
+                    ),
+                ):
+                    with self.assertRaises(HTTPException) as ctx:
+                        asyncio.run(rags.rag_chat(request))
+
+                self.assertEqual(ctx.exception.status_code, 500)
 
 
 if __name__ == "__main__":

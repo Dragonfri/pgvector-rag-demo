@@ -1,5 +1,6 @@
 import os
 import unittest
+from typing import get_type_hints
 from unittest.mock import patch
 
 from util import rag_llm
@@ -31,6 +32,11 @@ class _FakeClient:
 
 
 class RagLlmTest(unittest.TestCase):
+    def test_create_chat_completion_accepts_multimodal_message_content(self):
+        annotations = get_type_hints(create_chat_completion)
+
+        self.assertEqual(annotations["messages"], list[dict[str, object]])
+
     def test_openai_url_detection_requires_https_and_exact_hostname(self):
         self.assertTrue(_is_openai_base_url("https://api.openai.com/v1"))
 

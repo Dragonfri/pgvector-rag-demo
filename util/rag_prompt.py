@@ -1,3 +1,8 @@
+import base64
+
+from util.rag_retrieval import RagImageInput
+
+
 DEFAULT_RAG_SYSTEM_PROMPT = (
     "너는 검색된 참고 문맥을 우선 사용해 답하는 RAG assistant다. "
     "참고 문맥에 없는 내용은 추측하지 말고, 문맥에서 확인할 수 없다고 말한다. "
@@ -26,7 +31,8 @@ def build_rag_messages(
     chunks: list[dict],
     system_prompt: str | None = None,
     max_context_chars: int | None = DEFAULT_RAG_CONTEXT_MAX_CHARS,
-) -> list[dict[str, str]]:
+    images: tuple[RagImageInput, ...] = (),
+) -> list[dict[str, object]]:
     if not question.strip():
         raise ValueError("질문이 비어 있습니다.")
 
@@ -36,8 +42,11 @@ def build_rag_messages(
         chunk_index = chunk.get("chunk_index")
         similarity = chunk.get("similarity")
         content = str(chunk.get("content") or "").strip()
+        chunk_type = str(chunk.get("chunk_type") or "text")
+        page = chunk.get("page")
+        image_index = chunk.get("image_index")
         context_blocks.append(
-            f"[{index}] title={title}, chunk_index={chunk_index}, similarity={similarity}\n{content}"
+            f"[S{index}] 문서={title}, 유형={chunk_type}, 페이지={page}, 이미지={image_index}, 유사도={similarity}\n{content}"
         )
 
     context_text = "\n\n".join(context_blocks) if context_blocks else "검색된 참고 문맥이 없습니다."
@@ -49,7 +58,30 @@ def build_rag_messages(
         f"{question.strip()}"
     )
 
+    if not images:
+        return [
+            {"role": "system", "content": system_prompt or DEFAULT_RAG_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ]
+
+    image_references = "\n".join(
+        f"[{image.label}]은 [S{image.source_number}]의 원본 이미지입니다."
+        for image in images
+    )
+    content_parts: list[dict[str, object]] = [
+        {"type": "text", "text": f"{user_content}\n\n첨부 이미지:\n{image_references}"}
+    ]
+    content_parts.extend(
+        {
+            "type": "image_url",
+            "image_url": {
+                "url": f"data:{image.content_type};base64,{base64.b64encode(image.content).decode('ascii')}",
+                "detail": "high",
+            },
+        }
+        for image in images
+    )
     return [
         {"role": "system", "content": system_prompt or DEFAULT_RAG_SYSTEM_PROMPT},
-        {"role": "user", "content": user_content},
+        {"role": "user", "content": content_parts},
     ]

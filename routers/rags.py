@@ -18,7 +18,7 @@ from util.rag_embeddings import create_embedding
 from util.rag_ingestion import extract_and_enrich_document
 from util.rag_llm import create_chat_completion
 from util.rag_prompt import build_rag_messages, require_retrieved_chunks
-from util.rag_retrieval import deduplicate_chunks
+from util.rag_retrieval import deduplicate_chunks, load_retrieved_images
 
 
 router = APIRouter(
@@ -34,6 +34,22 @@ def _get_int_env(name: str, default: int) -> int:
         return int(value)
     except ValueError as exc:
         raise HTTPException(status_code=500, detail=f"{name}는 정수여야 합니다.") from exc
+
+
+def _get_bool_env(name: str, default: bool) -> bool:
+    value = os.getenv(name, "true" if default else "false")
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    raise HTTPException(status_code=500, detail=f"{name}는 true 또는 false여야 합니다.")
+
+
+def _get_positive_int_env(name: str, default: int) -> int:
+    value = _get_int_env(name, default)
+    if value <= 0:
+        raise HTTPException(status_code=500, detail=f"{name}는 양수여야 합니다.")
+    return value
 
 
 def _is_psycopg_error(exc: Exception) -> bool:
@@ -127,12 +143,23 @@ def _chat(
     question: str,
     top_k: int,
     max_context_chars: int,
+    attach_images: bool,
+    max_images: int,
+    max_image_side: int,
 ) -> tuple[str, list[dict]]:
     query_embedding = create_embedding(question)
     candidates = rag_db.search_chunks(user_uuid, query_embedding, _candidate_limit(top_k))
     chunks = deduplicate_chunks(candidates, top_k)
     require_retrieved_chunks(chunks)
-    messages = build_rag_messages(question, chunks, max_context_chars=max_context_chars)
+    images = ()
+    if attach_images:
+        images = load_retrieved_images(chunks, max_images=max_images, max_side=max_image_side)
+    messages = build_rag_messages(
+        question,
+        chunks,
+        max_context_chars=max_context_chars,
+        images=images,
+    )
     return create_chat_completion(messages), chunks
 
 
@@ -219,6 +246,9 @@ async def rag_chat(request: RagChatRequest):
             request.question,
             top_k,
             _get_int_env("RAG_CONTEXT_MAX_CHARS", 3000),
+            _get_bool_env("RAG_CHAT_ATTACH_IMAGES", True),
+            _get_positive_int_env("RAG_CHAT_MAX_IMAGES", 3),
+            _get_positive_int_env("RAG_CHAT_MAX_IMAGE_SIDE", 2048),
         )
         return {"chat": answer, "sources": chunks}
     except Exception as exc:

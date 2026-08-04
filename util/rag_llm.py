@@ -31,7 +31,7 @@ def build_llm_client() -> Any:
     return OpenAI(api_key=api_key, base_url=base_url)
 
 
-def create_chat_completion(messages: list[dict[str, str]], client: Any | None = None) -> str:
+def create_chat_completion(messages: list[dict[str, object]], client: Any | None = None) -> str:
     base_url = os.getenv("LLM_BASE_URL", "").strip()
     model_name = os.getenv("LLM_MODEL_NAME", "").strip()
     if not base_url:

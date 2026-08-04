@@ -76,6 +76,23 @@ class RagChunksTest(unittest.TestCase):
             ["한국어 문장입니다.", "다음입니다。", "中文结束！", "下一句？", "日本語です。", "次です！"],
         )
 
+    def test_text_chunks_preserve_nonwhitespace_text_across_line_breaks(self):
+        text = "Opening line without a terminator\nHe said \"Done.\"\n다음 문장입니다。끝입니다！"
+        drafts = build_chunk_drafts(
+            EnrichedDocument(
+                text=text,
+                assets=(),
+                processing=ProcessingSummary(),
+            ),
+            chunk_size=1,
+            sentence_overlap=0,
+        )
+
+        self.assertEqual(
+            "".join(character for draft in drafts for character in draft.content if not character.isspace()),
+            "".join(character for character in text if not character.isspace()),
+        )
+
     def test_figure_without_vision_or_page_text_uses_searchable_fallback(self):
         asset = PdfAsset(
             filename="page-0004-image-001.png",

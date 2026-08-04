@@ -8,7 +8,8 @@ from util.rag_pdf import PdfElement
 ALLOWED_CHUNK_TYPES = {"text", "table", "ocr", "figure"}
 
 _SENTENCE_PATTERN = re.compile(
-    r".+?(?:[.!?][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*(?=\s|$)|[\u3002\uFF01\uFF1F][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*|$)"
+    r".+?(?:[.!?][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*(?=\s|$)|[\u3002\uFF01\uFF1F][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*|$)",
+    re.DOTALL,
 )
 _SOURCE_METADATA = re.compile(r"<!--.*?-->", re.DOTALL)
 _MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")

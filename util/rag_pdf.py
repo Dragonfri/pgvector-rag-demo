@@ -4,6 +4,13 @@ from io import BytesIO
 from pathlib import Path
 from typing import Iterable
 
+from util.rag_captions import (
+    CaptionCandidate,
+    CaptionTarget,
+    TaggedCaption,
+    match_captions,
+)
+
 
 @dataclass(frozen=True)
 class PdfElement:
@@ -237,6 +244,7 @@ def _extract_text_and_image_elements(
     collect_ocr_candidates: bool,
     ocr_min_text_chars: int,
     ocr_render_dpi: int,
+    tagged_captions_by_page: dict[int, tuple[TaggedCaption, ...]] | None = None,
 ) -> tuple[list[PdfElement], list[PdfAsset], list[PdfOcrCandidate]]:
     try:
         import fitz
@@ -246,6 +254,7 @@ def _extract_text_and_image_elements(
     elements: list[PdfElement] = []
     assets: list[PdfAsset] = []
     ocr_candidates: list[PdfOcrCandidate] = []
+    tagged_captions_by_page = tagged_captions_by_page or {}
     normalized_asset_url_prefix = asset_url_prefix.rstrip("/")
     with fitz.open(stream=raw_bytes, filetype="pdf") as document:
         for page_index, page in enumerate(document, start=1):
@@ -263,6 +272,8 @@ def _extract_text_and_image_elements(
                     )
                 )
 
+            page_images: list[tuple[PdfAsset, str, int]] = []
+            image_targets: list[CaptionTarget] = []
             for image_index, image in enumerate(page.get_images(full=True), start=1):
                 extracted = document.extract_image(image[0])
                 if not extracted or not extracted.get("image"):
@@ -277,23 +288,54 @@ def _extract_text_and_image_elements(
                 width = int(extracted.get("width") or image[2] or 0)
                 height = int(extracted.get("height") or image[3] or 0)
 
-                assets.append(
-                    PdfAsset(
-                        filename=filename,
-                        content_type=content_type,
-                        content=bytes(extracted["image"]),
-                        page=page_index,
-                        image_index=image_index,
-                        width=width,
-                        height=height,
-                    )
+                asset = PdfAsset(
+                    filename=filename,
+                    content_type=content_type,
+                    content=bytes(extracted["image"]),
+                    page=page_index,
+                    image_index=image_index,
+                    width=width,
+                    height=height,
                 )
+                assets.append(asset)
+                page_images.append((asset, asset_url, image_index))
+
+                image_rects = page.get_image_rects(image[0])
+                if len(image_rects) == 1:
+                    rect = image_rects[0]
+                    image_targets.append(
+                        CaptionTarget(
+                            ("figure", image_index),
+                            "figure",
+                            (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)),
+                        )
+                    )
+
+            image_candidates = tuple(
+                CaptionCandidate(
+                    block_index,
+                    normalize_pdf_text(str(block[4])),
+                    (float(block[0]), float(block[1]), float(block[2]), float(block[3])),
+                )
+                for block_index, block in enumerate(page.get_text("blocks"), start=1)
+                if len(block) >= 7 and int(block[6]) == 0 and str(block[4]).strip()
+            )
+            matched_captions = match_captions(
+                tuple(image_targets),
+                image_candidates,
+                tagged_captions_by_page.get(page_index, ()),
+            )
+
+            for asset, asset_url, image_index in page_images:
                 elements.append(
                     PdfElement(
                         page=page_index,
                         source_type="figure",
                         content=f"![Figure {image_index} on page {page_index}]({asset_url})",
-                        caption=f"Figure {image_index} on page {page_index}",
+                        caption=matched_captions.get(
+                            ("figure", image_index),
+                            f"Figure {image_index} on page {page_index}",
+                        ),
                         image_index=image_index,
                     )
                 )
@@ -301,27 +343,142 @@ def _extract_text_and_image_elements(
     return elements, assets, ocr_candidates
 
 
-def _extract_table_elements(raw_bytes: bytes) -> list[PdfElement]:
+def _extract_tagged_captions(pdf: object, page: object) -> tuple[TaggedCaption, ...]:
+    try:
+        from pdfplumber.structure import PDFStructTree
+        from pdfplumber.utils import extract_text
+
+        structure_tree = PDFStructTree(pdf, page)
+        tagged: list[TaggedCaption] = []
+
+        def walk(elements: Iterable[object]) -> Iterable[object]:
+            for element in elements:
+                yield element
+                yield from walk(element.children)
+
+        for element in walk(structure_tree):
+            kind = str(element.type).lower()
+            if kind not in {"figure", "table"}:
+                continue
+            caption_elements = [
+                child for child in element.children if str(child.type).lower() == "caption"
+            ]
+            if len(caption_elements) != 1:
+                continue
+
+            caption_element = caption_elements[0]
+            caption_text = str(caption_element.actual_text or "").strip()
+            if not caption_text:
+                caption_mcids = {mcid for _, mcid in caption_element.all_mcids()}
+                caption_chars = [
+                    character
+                    for character in page.chars
+                    if character.get("mcid") in caption_mcids
+                ]
+                if caption_chars:
+                    caption_text = extract_text(caption_chars).strip()
+            if not caption_text:
+                caption_bbox = structure_tree.element_bbox(caption_element)
+                caption_text = str(page.crop(caption_bbox, strict=False).extract_text() or "").strip()
+            if not caption_text:
+                continue
+
+            parent_bbox = structure_tree.element_bbox(element)
+            tagged.append(
+                TaggedCaption(
+                    kind,
+                    normalize_pdf_text(caption_text),
+                    tuple(float(value) for value in parent_bbox),
+                )
+            )
+        return tuple(tagged)
+    except Exception:
+        return ()
+
+
+def _boxes_intersect(first: tuple[float, ...], second: tuple[float, ...]) -> bool:
+    return not (
+        first[2] <= second[0]
+        or second[2] <= first[0]
+        or first[3] <= second[1]
+        or second[3] <= first[1]
+    )
+
+
+def _extract_table_elements(
+    raw_bytes: bytes,
+) -> tuple[list[PdfElement], dict[int, tuple[TaggedCaption, ...]]]:
     try:
         import pdfplumber
     except ModuleNotFoundError:
-        return []
+        return [], {}
 
     elements: list[PdfElement] = []
+    tagged_captions_by_page: dict[int, tuple[TaggedCaption, ...]] = {}
     with pdfplumber.open(BytesIO(raw_bytes)) as pdf:
         for page_index, page in enumerate(pdf.pages, start=1):
-            for table_index, table in enumerate(page.extract_tables() or [], start=1):
-                markdown = _table_to_markdown(table)
+            tagged_captions = _extract_tagged_captions(pdf, page)
+            tagged_captions_by_page[page_index] = tagged_captions
+            tables = page.find_tables() or []
+            table_targets = tuple(
+                CaptionTarget(
+                    ("table", table_index),
+                    "table",
+                    tuple(float(value) for value in table.bbox),
+                )
+                for table_index, table in enumerate(tables, start=1)
+            )
+            table_bboxes = [target.bbox for target in table_targets]
+            table_candidates = tuple(
+                CaptionCandidate(
+                    line_index,
+                    normalize_pdf_text(str(line.get("text") or "")),
+                    (
+                        float(line["x0"]),
+                        float(line["top"]),
+                        float(line["x1"]),
+                        float(line["bottom"]),
+                    ),
+                )
+                for line_index, line in enumerate(
+                    page.extract_text_lines(return_chars=False),
+                    start=1,
+                )
+                if str(line.get("text") or "").strip()
+                and not any(
+                    _boxes_intersect(
+                        (
+                            float(line["x0"]),
+                            float(line["top"]),
+                            float(line["x1"]),
+                            float(line["bottom"]),
+                        ),
+                        table_bbox,
+                    )
+                    for table_bbox in table_bboxes
+                )
+            )
+            matched_captions = match_captions(
+                table_targets,
+                table_candidates,
+                tagged_captions,
+            )
+
+            for table_index, table in enumerate(tables, start=1):
+                markdown = _table_to_markdown(table.extract())
                 if markdown:
                     elements.append(
                         PdfElement(
                             page=page_index,
                             source_type="table",
                             content=markdown,
-                            caption=f"Table {table_index} on page {page_index}",
+                            caption=matched_captions.get(
+                                ("table", table_index),
+                                f"Table {table_index} on page {page_index}",
+                            ),
                         )
                     )
-    return elements
+    return elements, tagged_captions_by_page
 
 
 def extract_pdf(
@@ -341,14 +498,16 @@ def extract_pdf(
     if ocr_render_dpi <= 0:
         raise ValueError("ocr_render_dpi must be positive")
 
+    table_elements, tagged_captions_by_page = _extract_table_elements(raw_bytes)
     elements, assets, ocr_candidates = _extract_text_and_image_elements(
         raw_bytes,
         asset_url_prefix,
         collect_ocr_candidates=collect_ocr_candidates,
         ocr_min_text_chars=ocr_min_text_chars,
         ocr_render_dpi=ocr_render_dpi,
+        tagged_captions_by_page=tagged_captions_by_page,
     )
-    elements.extend(_extract_table_elements(raw_bytes))
+    elements.extend(table_elements)
     elements.sort(
         key=lambda element: (
             element.page,

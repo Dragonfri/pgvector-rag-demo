@@ -32,7 +32,60 @@ def _pdf_with_scanned_and_text_pages() -> bytes:
     return raw_bytes
 
 
+def _pdf_with_image_and_table(*, include_captions: bool) -> bytes:
+    import fitz
+    from PIL import Image
+
+    image_buffer = BytesIO()
+    Image.new("RGB", (178, 100), color=(40, 90, 180)).save(image_buffer, format="PNG")
+
+    document = fitz.open()
+    page = document.new_page(width=595, height=842)
+    page.insert_image(fitz.Rect(72, 72, 250, 172), stream=image_buffer.getvalue())
+    if include_captions:
+        page.insert_text((72, 188), "Measured accuracy across test conditions")
+
+    for x in (72, 180, 300):
+        page.draw_line((x, 300), (x, 360), color=(0, 0, 0), width=1)
+    for y in (300, 330, 360):
+        page.draw_line((72, y), (300, y), color=(0, 0, 0), width=1)
+    page.insert_text((80, 320), "Model")
+    page.insert_text((188, 320), "Latency")
+    page.insert_text((80, 350), "Base")
+    page.insert_text((188, 350), "42 ms")
+    if include_captions:
+        page.insert_text((72, 378), "Processing time by model")
+
+    raw_bytes = document.tobytes()
+    document.close()
+    return raw_bytes
+
+
 class RagPdfTest(unittest.TestCase):
+    def test_extract_pdf_matches_unlabeled_image_and_table_captions(self):
+        conversion = extract_pdf(
+            "paper.pdf",
+            _pdf_with_image_and_table(include_captions=True),
+        )
+
+        figure = next(element for element in conversion.elements if element.source_type == "figure")
+        table = next(element for element in conversion.elements if element.source_type == "table")
+        self.assertEqual(figure.caption, "Measured accuracy across test conditions")
+        self.assertEqual(table.caption, "Processing time by model")
+        self.assertIn("Caption: Measured accuracy across test conditions", conversion.markdown)
+        self.assertIn("Caption: Processing time by model", conversion.markdown)
+
+    def test_extract_pdf_keeps_generated_caption_fallbacks(self):
+        conversion = extract_pdf(
+            "paper.pdf",
+            _pdf_with_image_and_table(include_captions=False),
+        )
+
+        figure = next(element for element in conversion.elements if element.source_type == "figure")
+        table = next(element for element in conversion.elements if element.source_type == "table")
+        self.assertEqual(figure.caption, "Figure 1 on page 1")
+        self.assertEqual(table.caption, "Table 1 on page 1")
+
     def test_extract_pdf_renders_only_low_text_pages_as_ocr_candidates(self):
         raw_bytes = _pdf_with_scanned_and_text_pages()
 

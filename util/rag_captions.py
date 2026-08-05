@@ -13,6 +13,14 @@ AMBIGUITY_MARGIN = 10.0
 
 _FIGURE_LABEL_PATTERN = re.compile(r"(?:\bfig(?:ure)?\.?|그림|도)\s*\d*", re.IGNORECASE)
 _TABLE_LABEL_PATTERN = re.compile(r"(?:\btable|표)\s*\d*", re.IGNORECASE)
+_FIGURE_NUMBERED_CAPTION_PATTERN = re.compile(
+    r"^(?:fig(?:ure)?\.?|그림|도)\s*\d+",
+    re.IGNORECASE,
+)
+_TABLE_NUMBERED_CAPTION_PATTERN = re.compile(
+    r"^(?:table|표)\s*\d+",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -43,7 +51,19 @@ def match_captions(
 ) -> dict[CaptionKey, str]:
     matches = _match_tagged_captions(targets, tagged)
     unmatched_targets = tuple(target for target in targets if target.key not in matches)
-    matches.update(_match_geometric_captions(unmatched_targets, candidates))
+    ordered_matches = _match_numbered_captions_in_reading_order(
+        unmatched_targets,
+        candidates,
+    )
+    matches.update(ordered_matches)
+    unmatched_targets = tuple(target for target in unmatched_targets if target.key not in matches)
+    used_texts = set(ordered_matches.values())
+    remaining_candidates = tuple(
+        candidate
+        for candidate in candidates
+        if _normalize_text(candidate.text) not in used_texts
+    )
+    matches.update(_match_geometric_captions(unmatched_targets, remaining_candidates))
     return matches
 
 
@@ -104,6 +124,50 @@ def _match_geometric_captions(
     return matches
 
 
+def _match_numbered_captions_in_reading_order(
+    targets: tuple[CaptionTarget, ...],
+    candidates: tuple[CaptionCandidate, ...],
+) -> dict[CaptionKey, str]:
+    matches: dict[CaptionKey, str] = {}
+    for kind in {target.kind for target in targets}:
+        kind_targets = sorted(
+            (target for target in targets if target.kind == kind),
+            key=lambda target: (target.bbox[1], target.bbox[0]),
+        )
+        pattern = (
+            _FIGURE_NUMBERED_CAPTION_PATTERN
+            if kind == "figure"
+            else _TABLE_NUMBERED_CAPTION_PATTERN
+        )
+        numbered_candidates = sorted(
+            (
+                candidate
+                for candidate in candidates
+                if pattern.search(_normalize_text(candidate.text))
+                and any(
+                    (_caption_score(target, candidate, _normalize_text(candidate.text)) or 0)
+                    >= MIN_CAPTION_SCORE
+                    for target in kind_targets
+                )
+            ),
+            key=lambda candidate: (candidate.bbox[1], candidate.bbox[0]),
+        )
+        if not kind_targets or len(kind_targets) != len(numbered_candidates):
+            continue
+
+        ordered_pairs: list[tuple[CaptionTarget, CaptionCandidate, str]] = []
+        for target, candidate in zip(kind_targets, numbered_candidates):
+            text = _normalize_text(candidate.text)
+            score = _caption_score(target, candidate, text)
+            if score is None or score < MIN_CAPTION_SCORE:
+                ordered_pairs = []
+                break
+            ordered_pairs.append((target, candidate, text))
+        for target, _, text in ordered_pairs:
+            matches[target.key] = text
+    return matches
+
+
 def _caption_score(
     target: CaptionTarget,
     candidate: CaptionCandidate,
@@ -119,10 +183,11 @@ def _caption_score(
         return None
 
     score = overlap * 50.0 + (1.0 - gap / MAX_VERTICAL_GAP) * 40.0
-    if len(text) <= 240:
-        score += 10.0
     pattern = _FIGURE_LABEL_PATTERN if target.kind == "figure" else _TABLE_LABEL_PATTERN
-    if pattern.search(text):
+    has_label = bool(pattern.search(text))
+    if len(text) <= 240 and not has_label:
+        score += 10.0
+    if has_label:
         score += 20.0
     return score
 

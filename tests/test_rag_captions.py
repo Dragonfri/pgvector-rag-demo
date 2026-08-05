@@ -62,6 +62,28 @@ class RagCaptionsTest(unittest.TestCase):
             {("figure", 1): "공유될 수 없는 설명"},
         )
 
+    def test_matches_consecutive_labeled_figures_in_vertical_reading_order(self):
+        targets = (
+            CaptionTarget(("figure", 1), "figure", (72, 313, 554, 509)),
+            CaptionTarget(("figure", 2), "figure", (72, 50, 554, 250)),
+        )
+        figure_11 = "Figure 11. " + (
+            "Photoelectron transit time distributions from the whole photocathode. " * 3
+        )
+        figure_12 = "Figure 12. " + ("Incident photoelectron distribution on the MCP input face. " * 5)
+        candidates = (
+            CaptionCandidate(11, figure_11, (156, 259, 553, 291)),
+            CaptionCandidate(12, figure_12, (156, 518, 553, 560)),
+        )
+
+        self.assertEqual(
+            match_captions(targets, candidates),
+            {
+                ("figure", 1): " ".join(figure_12.split()),
+                ("figure", 2): " ".join(figure_11.split()),
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

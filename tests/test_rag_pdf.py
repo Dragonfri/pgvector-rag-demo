@@ -61,7 +61,46 @@ def _pdf_with_image_and_table(*, include_captions: bool) -> bytes:
     return raw_bytes
 
 
+def _pdf_with_consecutive_composite_figures() -> bytes:
+    import fitz
+    from PIL import Image
+
+    lower_image = BytesIO()
+    upper_image = BytesIO()
+    Image.new("RGB", (1000, 400), color=(40, 90, 180)).save(lower_image, format="PNG")
+    Image.new("RGB", (1000, 400), color=(180, 60, 40)).save(upper_image, format="PNG")
+
+    figure_11 = "Figure 11. " + (
+        "Photoelectron transit time distributions from the whole photocathode. " * 3
+    )
+    figure_12 = "Figure 12. " + ("Incident photoelectron distribution on the MCP input face. " * 5)
+
+    document = fitz.open()
+    page = document.new_page(width=595, height=782)
+    page.insert_image(fitz.Rect(72, 313, 554, 509), stream=lower_image.getvalue())
+    page.insert_image(fitz.Rect(72, 50, 554, 250), stream=upper_image.getvalue())
+    page.insert_textbox(fitz.Rect(156, 259, 554, 292), figure_11, fontsize=8)
+    page.insert_textbox(fitz.Rect(156, 518, 554, 566), figure_12, fontsize=8)
+    raw_bytes = document.tobytes()
+    document.close()
+    return raw_bytes
+
+
 class RagPdfTest(unittest.TestCase):
+    def test_extract_pdf_matches_consecutive_labeled_figures_by_vertical_order(self):
+        conversion = extract_pdf(
+            "paper.pdf",
+            _pdf_with_consecutive_composite_figures(),
+        )
+
+        figures = {
+            element.image_index: element
+            for element in conversion.elements
+            if element.source_type == "figure"
+        }
+        self.assertTrue(figures[1].caption.startswith("Figure 12."))
+        self.assertTrue(figures[2].caption.startswith("Figure 11."))
+
     def test_extract_pdf_matches_unlabeled_image_and_table_captions(self):
         conversion = extract_pdf(
             "paper.pdf",

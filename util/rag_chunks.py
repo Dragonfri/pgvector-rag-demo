@@ -12,6 +12,7 @@ _SENTENCE_PATTERN = re.compile(
     re.DOTALL,
 )
 _GENERIC_FIGURE_CAPTION = re.compile(r"^Figure \d+ on page \d+$")
+_GENERIC_TABLE_CAPTION = re.compile(r"^Table \d+ on page \d+$")
 
 
 @dataclass(frozen=True)
@@ -338,20 +339,19 @@ def _build_pdf_drafts(
         figure = figures.get(key)
         vision = visions.get(key)
         page, image_index = key
-        content_parts: list[str] = []
+        caption = sanitize_rag_text(figure.caption) if figure and figure.caption else ""
+        caption_line = _caption_line(caption, _GENERIC_FIGURE_CAPTION)
+        content_parts: list[str] = [caption_line] if caption_line else []
         for element in (figure, vision):
             if element:
                 sanitized_content = sanitize_rag_text(element.content)
-                if sanitized_content:
+                if sanitized_content and sanitized_content not in content_parts:
                     content_parts.append(sanitized_content)
         content = "\n\n".join(content_parts)
         fallback = f"Figure asset on page {page}, image {image_index or 0}."
         if not content:
             content = fallback
         embedding_parts = list(content_parts)
-        caption = sanitize_rag_text(figure.caption) if figure and figure.caption else ""
-        if caption and not _GENERIC_FIGURE_CAPTION.fullmatch(caption):
-            embedding_parts.append(caption)
         embedding_parts.append(text_context.get(page, ""))
         embedding_text = _embedding_text("\n\n".join(embedding_parts))
         if not embedding_text:
@@ -376,21 +376,32 @@ def _build_pdf_drafts(
 def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDraft]:
     sanitized_content = sanitize_rag_text(element.content)
     lines = [line for line in sanitized_content.splitlines() if line.strip()]
+    caption = sanitize_rag_text(element.caption) if element.caption else ""
+    caption_line = _caption_line(caption, _GENERIC_TABLE_CAPTION)
     if len(lines) < 2:
-        return _build_text_drafts(sanitized_content, chunk_size, 0, chunk_type="table", page=element.page)
+        plain_content = "\n".join(part for part in (caption_line, sanitized_content) if part)
+        return _build_text_drafts(plain_content, chunk_size, 0, chunk_type="table", page=element.page)
 
     header = lines[:2]
+    caption_line = _bounded_table_caption(caption_line, header, chunk_size)
+    content_prefix = [line for line in (caption_line, *header) if line]
     rows = [
         fragment
         for row in lines[2:]
-        for fragment in _split_oversized_table_row(header, row, chunk_size)
+        for fragment in _split_oversized_table_row(
+            header,
+            row,
+            chunk_size,
+            caption_line=caption_line,
+        )
     ]
     if not rows:
-        content = _bounded_text("\n".join(header), chunk_size)
+        content = _bounded_text("\n".join(content_prefix), chunk_size)
+        embedding_text = _join_table_embedding(caption_line, header[0], ())
         return [
             RagChunkDraft(
                 content,
-                _bounded_text(_table_embedding_text(header[0], ()), chunk_size),
+                _bounded_text(embedding_text, chunk_size),
                 "table",
                 page=element.page,
             )
@@ -399,16 +410,23 @@ def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDr
     drafts: list[RagChunkDraft] = []
     current_rows: list[str] = []
     for row in rows:
-        candidate = "\n".join((*header, *current_rows, row))
-        candidate_embedding = _table_embedding_text(header[0], [*current_rows, row])
+        candidate = "\n".join((*content_prefix, *current_rows, row))
+        candidate_embedding = _join_table_embedding(
+            caption_line,
+            header[0],
+            [*current_rows, row],
+        )
         if current_rows and (
             len(candidate) > chunk_size or len(candidate_embedding) > chunk_size
         ):
-            content = "\n".join((*header, *current_rows))
+            content = "\n".join((*content_prefix, *current_rows))
             drafts.append(
                 RagChunkDraft(
                     content,
-                    _bounded_text(_table_embedding_text(header[0], current_rows), chunk_size),
+                    _bounded_text(
+                        _join_table_embedding(caption_line, header[0], current_rows),
+                        chunk_size,
+                    ),
                     "table",
                     page=element.page,
                 )
@@ -417,11 +435,14 @@ def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDr
         else:
             current_rows.append(row)
 
-    content = "\n".join((*header, *current_rows))
+    content = "\n".join((*content_prefix, *current_rows))
     drafts.append(
         RagChunkDraft(
             content,
-            _bounded_text(_table_embedding_text(header[0], current_rows), chunk_size),
+            _bounded_text(
+                _join_table_embedding(caption_line, header[0], current_rows),
+                chunk_size,
+            ),
             "table",
             page=element.page,
         )
@@ -433,8 +454,10 @@ def _split_oversized_table_row(
     header: list[str],
     row: str,
     chunk_size: int,
+    *,
+    caption_line: str = "",
 ) -> list[str]:
-    prefix = "\n".join(header) + "\n"
+    prefix = "\n".join(line for line in (caption_line, *header) if line) + "\n"
     if len(prefix) + len(row) <= chunk_size:
         return [row]
 
@@ -444,7 +467,7 @@ def _split_oversized_table_row(
 
     row_overhead = 3 * len(cells) + 1
     headers = _markdown_table_cells(header[0])
-    embedding_overhead = sum(
+    embedding_overhead = len(caption_line) + (1 if caption_line else 0) + sum(
         len(headers[index] if index < len(headers) and headers[index] else f"Column {index + 1}") + 2
         for index in range(len(cells))
     ) + (2 * max(0, len(cells) - 1))
@@ -471,6 +494,34 @@ def _bounded_text(text: str, chunk_size: int) -> str:
     if len(text) <= chunk_size:
         return text
     return _split_overlong_text(text, chunk_size)[0]
+
+
+def _caption_line(caption: str, generic_pattern: re.Pattern[str]) -> str:
+    if not caption:
+        return ""
+    if generic_pattern.fullmatch(caption):
+        return caption
+    return f"Caption: {caption}"
+
+
+def _bounded_table_caption(caption_line: str, header: list[str], chunk_size: int) -> str:
+    if not caption_line:
+        return ""
+    header_content_length = len("\n".join(header))
+    header_embedding_length = len(_table_embedding_text(header[0], ()))
+    budget = chunk_size - max(header_content_length, header_embedding_length) - 2
+    if budget <= 0:
+        return _bounded_text(caption_line, 1)
+    return _bounded_text(caption_line, budget)
+
+
+def _join_table_embedding(
+    caption_line: str,
+    header_row: str,
+    rows: tuple[str, ...] | list[str],
+) -> str:
+    table_text = _table_embedding_text(header_row, rows)
+    return "\n".join(part for part in (caption_line, table_text) if part)
 
 
 def _table_embedding_text(header_row: str, rows: tuple[str, ...] | list[str]) -> str:
@@ -529,7 +580,7 @@ def _text_context_by_page(elements: list[PdfElement]) -> dict[int, str]:
 def _embedding_text(content: str) -> str:
     text = sanitize_rag_text(content)
     lines = [line.strip() for line in text.splitlines()]
-    return "\n".join(line for line in lines if line and not _GENERIC_FIGURE_CAPTION.fullmatch(line))
+    return "\n".join(line for line in lines if line)
 
 
 def _element_sort_key(element: PdfElement) -> tuple[int, int, int]:

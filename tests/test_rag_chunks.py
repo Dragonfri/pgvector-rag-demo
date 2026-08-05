@@ -254,12 +254,102 @@ class RagChunksTest(unittest.TestCase):
 
         figure = build_chunk_drafts(document, chunk_size=80)[0]
 
-        self.assertEqual(
-            figure.content,
-            "Figure 1 on page 4\n\nFigure asset on page 4, image 1.",
-        )
-        self.assertEqual(figure.embedding_text, "Figure asset on page 4, image 1.")
+        self.assertEqual(figure.content, "Figure 1 on page 4")
+        self.assertEqual(figure.embedding_text, "Figure 1 on page 4")
         self.assertEqual(figure.asset_filename, asset.filename)
+
+    def test_figure_caption_precedes_vision_and_page_context(self):
+        asset = PdfAsset(
+            filename="page-0004-image-001.png",
+            content_type="image/png",
+            content=b"image",
+            page=4,
+            image_index=1,
+            width=200,
+            height=200,
+        )
+        document = EnrichedDocument(
+            text="# paper.pdf",
+            assets=(asset,),
+            processing=ProcessingSummary(),
+            elements=(
+                PdfElement(
+                    page=4,
+                    source_type="text",
+                    content="주변 본문은 실험 조건을 설명합니다.",
+                ),
+                PdfElement(
+                    page=4,
+                    source_type="figure",
+                    content="![Figure 1 on page 4](/rags/documents/page-0004-image-001.png)",
+                    caption="문서 작성자의 성능 비교",
+                    image_index=1,
+                ),
+                PdfElement(
+                    page=4,
+                    source_type="vision",
+                    content="AI 분석: 막대의 높이를 비교합니다.",
+                    image_index=1,
+                ),
+            ),
+        )
+
+        figure = next(
+            draft
+            for draft in build_chunk_drafts(document, chunk_size=300)
+            if draft.chunk_type == "figure"
+        )
+
+        self.assertTrue(figure.content.startswith("Caption: 문서 작성자의 성능 비교"))
+        self.assertTrue(figure.embedding_text.startswith("Caption: 문서 작성자의 성능 비교"))
+        self.assertLess(
+            figure.embedding_text.index("문서 작성자의 성능 비교"),
+            figure.embedding_text.index("AI 분석"),
+        )
+
+    def test_split_table_chunks_repeat_caption_first_and_remain_bounded(self):
+        table_header = "| Model | Latency |\n| --- | --- |"
+        table_rows = (
+            "| Alpha | 10 milliseconds |",
+            "| Beta | 20 milliseconds |",
+            "| Gamma | 30 milliseconds |",
+            "| Delta | 40 milliseconds |",
+        )
+        document = EnrichedDocument(
+            text="# paper.pdf",
+            assets=(),
+            processing=ProcessingSummary(),
+            elements=(
+                PdfElement(
+                    page=2,
+                    source_type="table",
+                    content="\n".join((table_header, *table_rows)),
+                    caption="모델별 처리 시간",
+                ),
+            ),
+        )
+        chunk_size = 100
+
+        table_drafts = [
+            draft
+            for draft in build_chunk_drafts(document, chunk_size=chunk_size)
+            if draft.chunk_type == "table"
+        ]
+
+        self.assertGreater(len(table_drafts), 1)
+        self.assertTrue(
+            all(draft.content.startswith("Caption: 모델별 처리 시간") for draft in table_drafts)
+        )
+        self.assertTrue(
+            all(
+                draft.embedding_text.startswith("Caption: 모델별 처리 시간")
+                for draft in table_drafts
+            )
+        )
+        self.assertTrue(all(len(draft.content) <= chunk_size for draft in table_drafts))
+        self.assertTrue(
+            all(len(draft.embedding_text) <= chunk_size for draft in table_drafts)
+        )
 
     def test_empty_figure_alt_still_emits_asset_chunk(self):
         asset = PdfAsset(
@@ -393,7 +483,7 @@ class RagChunksTest(unittest.TestCase):
             ),
         )
 
-        drafts = build_chunk_drafts(document, chunk_size=70)
+        drafts = build_chunk_drafts(document, chunk_size=105)
 
         figure = next(draft for draft in drafts if draft.chunk_type == "figure")
         self.assertEqual(figure.page, 6)
@@ -406,16 +496,20 @@ class RagChunksTest(unittest.TestCase):
 
         table_drafts = [draft for draft in drafts if draft.chunk_type == "table"]
         self.assertGreaterEqual(len(table_drafts), 2)
-        self.assertTrue(all(draft.content.startswith(table_header) for draft in table_drafts))
+        table_prefix = f"Table 1 on page 5\n{table_header}"
+        self.assertTrue(all(draft.content.startswith(table_prefix) for draft in table_drafts))
         self.assertEqual(
-            [line for draft in table_drafts for line in draft.content.splitlines()[2:]],
+            [line for draft in table_drafts for line in draft.content.splitlines()[3:]],
             list(table_rows),
         )
         embedding_rows = [
             line
             for draft in table_drafts
-            for line in draft.embedding_text.splitlines()
+            for line in draft.embedding_text.splitlines()[1:]
         ]
+        self.assertTrue(
+            all(draft.embedding_text.startswith("Table 1 on page 5") for draft in table_drafts)
+        )
         self.assertEqual(
             embedding_rows,
             [

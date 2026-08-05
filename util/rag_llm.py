@@ -51,5 +51,8 @@ def create_chat_completion(messages: list[dict[str, object]], client: Any | None
     else:
         completion_kwargs["max_tokens"] = max_tokens
 
-    response = llm_client.chat.completions.create(**completion_kwargs)
+    try:
+        response = llm_client.chat.completions.create(**completion_kwargs)
+    except Exception:
+        raise RuntimeError("LLM chat completion failed.") from None
     return (response.choices[0].message.content or "").strip()

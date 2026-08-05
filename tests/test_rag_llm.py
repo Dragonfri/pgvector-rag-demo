@@ -4,15 +4,20 @@ from typing import get_type_hints
 from unittest.mock import patch
 
 from util import rag_llm
+from util.rag_prompt import build_rag_messages
 from util.rag_llm import _is_openai_base_url, create_chat_completion
+from util.rag_retrieval import RagImageInput
 
 
 class _FakeCompletions:
-    def __init__(self):
+    def __init__(self, error: Exception | None = None):
         self.kwargs = None
+        self.error = error
 
     def create(self, **kwargs):
         self.kwargs = kwargs
+        if self.error is not None:
+            raise self.error
 
         class _Message:
             content = "ok"
@@ -27,11 +32,48 @@ class _FakeCompletions:
 
 
 class _FakeClient:
-    def __init__(self):
-        self.chat = type("Chat", (), {"completions": _FakeCompletions()})()
+    def __init__(self, error: Exception | None = None):
+        self.chat = type("Chat", (), {"completions": _FakeCompletions(error)})()
 
 
 class RagLlmTest(unittest.TestCase):
+    def test_create_chat_completion_hides_sdk_exception_payload(self):
+        messages = build_rag_messages(
+            "question",
+            [{"content": "matching evidence"}],
+            images=(
+                RagImageInput(
+                    label="IMG1",
+                    source_number=1,
+                    content=b"private image bytes",
+                    content_type="image/png",
+                ),
+            ),
+        )
+        reflected_payload = messages[1]["content"][1]["image_url"]["url"]
+        client = _FakeClient(RuntimeError(f"request rejected: {reflected_payload}"))
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-5.4-mini",
+            },
+            clear=True,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                create_chat_completion(messages, client=client)
+
+        self.assertEqual(str(ctx.exception), "LLM chat completion failed.")
+        self.assertNotIn(reflected_payload, str(ctx.exception))
+
+    def test_create_chat_completion_keeps_missing_configuration_message(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError) as ctx:
+                create_chat_completion([{"role": "user", "content": "question"}])
+
+        self.assertIn("LLM_BASE_URL", str(ctx.exception))
+
     def test_create_chat_completion_accepts_multimodal_message_content(self):
         annotations = get_type_hints(create_chat_completion)
 

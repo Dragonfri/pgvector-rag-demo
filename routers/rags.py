@@ -16,7 +16,7 @@ from util.rag_assets import (
 from util.rag_chunks import build_chunk_drafts
 from util.rag_embeddings import create_embedding
 from util.rag_ingestion import extract_and_enrich_document
-from util.rag_llm import create_chat_completion
+from util.rag_llm import _is_openai_base_url, create_chat_completion
 from util.rag_prompt import build_rag_messages, require_retrieved_chunks
 from util.rag_retrieval import deduplicate_chunks, load_retrieved_images
 
@@ -240,13 +240,19 @@ async def search(request: RagSearchRequest):
 async def rag_chat(request: RagChatRequest):
     try:
         top_k = request.top_k or _get_int_env("RAG_TOP_K", 5)
+        attach_images = _get_bool_env("RAG_CHAT_ATTACH_IMAGES", True)
+        allow_custom_vision = _get_bool_env("RAG_CHAT_ALLOW_CUSTOM_VISION", False)
+        attach_images = attach_images and (
+            _is_openai_base_url(os.getenv("LLM_BASE_URL", "").strip())
+            or allow_custom_vision
+        )
         answer, chunks = await run_in_threadpool(
             _chat,
             request.user_uuid,
             request.question,
             top_k,
             _get_int_env("RAG_CONTEXT_MAX_CHARS", 3000),
-            _get_bool_env("RAG_CHAT_ATTACH_IMAGES", True),
+            attach_images,
             _get_positive_int_env("RAG_CHAT_MAX_IMAGES", 3),
             _get_positive_int_env("RAG_CHAT_MAX_IMAGE_SIDE", 2048),
         )

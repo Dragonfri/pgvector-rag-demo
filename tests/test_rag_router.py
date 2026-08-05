@@ -10,6 +10,7 @@ from fastapi import HTTPException, UploadFile
 from starlette.datastructures import Headers
 
 from routers import rags
+from util import rag_llm
 from util.rag_chunks import RagChunkDraft
 from util.rag_ingestion import EnrichedDocument, ProcessingSummary
 from util.rag_pdf import PdfAsset
@@ -460,6 +461,49 @@ class RagRouterTest(unittest.TestCase):
         load_images.assert_called_once_with(chunks, max_images=3, max_side=2048)
         self.assertIsInstance(completion.call_args.args[0][1]["content"], str)
 
+    def test_rag_chat_hides_reflected_image_data_when_llm_request_fails(self):
+        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
+        image = RagImageInput(
+            label="IMG1",
+            source_number=1,
+            content=b"private image bytes",
+            content_type="image/png",
+        )
+        request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=1)
+
+        def call_llm(messages):
+            return rag_llm.create_chat_completion(
+                messages,
+                client=_PayloadReflectingClient(),
+            )
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "LLM_BASE_URL": "https://api.openai.com/v1",
+                    "LLM_MODEL_NAME": "gpt-5.4-mini",
+                },
+                clear=True,
+            ),
+            patch(
+                "routers.rags.run_in_threadpool",
+                new_callable=AsyncMock,
+                create=True,
+                side_effect=_run_blocking_call_inline,
+            ),
+            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
+            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
+            patch("routers.rags.load_retrieved_images", return_value=(image,)),
+            patch("routers.rags.create_chat_completion", side_effect=call_llm),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(rags.rag_chat(request))
+
+        self.assertEqual(ctx.exception.status_code, 500)
+        self.assertEqual(ctx.exception.detail, "LLM chat completion failed.")
+        self.assertNotIn("data:image", ctx.exception.detail)
+
     def test_rag_chat_passes_image_configuration_to_chat_worker(self):
         request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=2)
 
@@ -467,6 +511,7 @@ class RagRouterTest(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
+                    "LLM_BASE_URL": "https://api.openai.com/v1",
                     "RAG_CHAT_ATTACH_IMAGES": "true",
                     "RAG_CHAT_MAX_IMAGES": "2",
                     "RAG_CHAT_MAX_IMAGE_SIDE": "1024",
@@ -486,6 +531,71 @@ class RagRouterTest(unittest.TestCase):
             (rags._chat, "user-1", "question", 2, 3000, True, 2, 1024),
         )
         self.assertEqual(response, {"chat": "answer", "sources": []})
+
+    def test_rag_chat_disables_images_for_custom_llm_without_vision_opt_in(self):
+        request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=2)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "LLM_BASE_URL": "http://llm.local/v1",
+                    "RAG_CHAT_ATTACH_IMAGES": "true",
+                },
+                clear=True,
+            ),
+            patch(
+                "routers.rags.run_in_threadpool",
+                new_callable=AsyncMock,
+                return_value=("answer", []),
+            ) as threadpool,
+        ):
+            asyncio.run(rags.rag_chat(request))
+
+        self.assertFalse(threadpool.await_args.args[5])
+
+    def test_rag_chat_allows_images_for_custom_llm_with_vision_opt_in(self):
+        request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=2)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "LLM_BASE_URL": "http://llm.local/v1",
+                    "RAG_CHAT_ATTACH_IMAGES": "true",
+                    "RAG_CHAT_ALLOW_CUSTOM_VISION": "true",
+                },
+                clear=True,
+            ),
+            patch(
+                "routers.rags.run_in_threadpool",
+                new_callable=AsyncMock,
+                return_value=("answer", []),
+            ) as threadpool,
+        ):
+            asyncio.run(rags.rag_chat(request))
+
+        self.assertTrue(threadpool.await_args.args[5])
+
+    def test_rag_chat_rejects_noncanonical_custom_vision_boolean(self):
+        request = rags.RagChatRequest(user_uuid="user-1", question="question")
+
+        with (
+            patch.dict(
+                os.environ,
+                {"RAG_CHAT_ALLOW_CUSTOM_VISION": "True"},
+                clear=True,
+            ),
+            patch(
+                "routers.rags.run_in_threadpool",
+                new_callable=AsyncMock,
+                return_value=("answer", []),
+            ),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(rags.rag_chat(request))
+
+        self.assertEqual(ctx.exception.status_code, 500)
 
     def test_rag_chat_rejects_noncanonical_image_attachment_boolean(self):
         request = rags.RagChatRequest(user_uuid="user-1", question="question")
@@ -524,6 +634,15 @@ class RagRouterTest(unittest.TestCase):
                         asyncio.run(rags.rag_chat(request))
 
                 self.assertEqual(ctx.exception.status_code, 500)
+
+class _PayloadReflectingCompletions:
+    def create(self, **kwargs):
+        raise RuntimeError(repr(kwargs["messages"]))
+
+
+class _PayloadReflectingClient:
+    def __init__(self):
+        self.chat = type("Chat", (), {"completions": _PayloadReflectingCompletions()})()
 
 
 if __name__ == "__main__":

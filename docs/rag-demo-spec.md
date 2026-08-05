@@ -309,7 +309,7 @@ $env:RAG_DB_USER = "rag_structured_integration"
 $env:RAG_DB_NAME = "rag_structured_integration"
 $env:RAG_DB_PASSWORD = "rag-structured-integration-password"
 $env:RAG_RUN_INTEGRATION = "1"
-docker compose -p $env:RAG_INTEGRATION_PROJECT up -d rag-postgres
+docker compose -p $env:RAG_INTEGRATION_PROJECT up -d --wait rag-postgres
 .\.venv\Scripts\python.exe -m unittest tests.test_rag_integration.RagPostgresqlIntegrationTest -v
 docker compose -p $env:RAG_INTEGRATION_PROJECT down -v --remove-orphans
 Remove-Item Env:RAG_RUN_INTEGRATION

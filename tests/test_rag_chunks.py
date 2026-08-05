@@ -151,6 +151,21 @@ class RagChunksTest(unittest.TestCase):
         self.assertEqual(sanitized, "Caption: latency comparison.\n\nOCR: 42 ms")
         self.assertNotIn("source_type", sanitized)
 
+    def test_sanitizer_preserves_malformed_markup_and_following_evidence(self):
+        fixtures = (
+            "Before <!-- unterminated comment\nEvidence remains.",
+            "Before ![Chart](https://assets.example/unclosed\nEvidence remains.",
+            "Before ![Chart](https://assets.example/unclosed\nEvidence remains.)",
+            "Before ![Chart][unclosed-reference\nEvidence remains.",
+            "Before ![Chart][unclosed-reference\nEvidence remains.]",
+        )
+
+        for source in fixtures:
+            with self.subTest(source=source):
+                sanitized = sanitize_rag_text(source)
+                self.assertEqual(sanitized, source)
+                self.assertIn("Evidence remains.", sanitized)
+
     def test_chunk_builder_sanitizes_display_and_embedding_text(self):
         document = EnrichedDocument(
             text=(
@@ -245,6 +260,86 @@ class RagChunksTest(unittest.TestCase):
         )
         self.assertEqual(figure.embedding_text, "Figure asset on page 4, image 1.")
         self.assertEqual(figure.asset_filename, asset.filename)
+
+    def test_empty_figure_alt_still_emits_asset_chunk(self):
+        asset = PdfAsset(
+            filename="page-0002-image-001.png",
+            content_type="image/png",
+            content=b"image",
+            page=2,
+            image_index=1,
+            width=200,
+            height=200,
+        )
+        document = EnrichedDocument(
+            text="# paper.pdf",
+            assets=(asset,),
+            processing=ProcessingSummary(),
+            elements=(
+                PdfElement(
+                    page=2,
+                    source_type="figure",
+                    content="![](/rags/documents/page-0002-image-001.png)",
+                    image_index=1,
+                ),
+            ),
+        )
+
+        drafts = build_chunk_drafts(document, chunk_size=80)
+
+        self.assertEqual(len(drafts), 1)
+        self.assertEqual(drafts[0].chunk_type, "figure")
+        self.assertEqual(drafts[0].asset_filename, asset.filename)
+        self.assertIn("Figure asset on page 2, image 1.", drafts[0].content)
+
+    def test_figure_and_oversized_table_rows_remain_bounded(self):
+        asset = PdfAsset(
+            filename="page-0003-image-001.png",
+            content_type="image/png",
+            content=b"image",
+            page=3,
+            image_index=1,
+            width=200,
+            height=200,
+        )
+        header = "| Name | Description |\n| --- | --- |"
+        document = EnrichedDocument(
+            text="# paper.pdf",
+            assets=(asset,),
+            processing=ProcessingSummary(),
+            elements=(
+                PdfElement(
+                    page=2,
+                    source_type="table",
+                    content=header + "\n| sample | " + ("long value " * 30) + "|",
+                ),
+                PdfElement(
+                    page=3,
+                    source_type="figure",
+                    content="![Chart](/rags/documents/page-0003-image-001.png)",
+                    image_index=1,
+                ),
+                PdfElement(
+                    page=3,
+                    source_type="vision",
+                    content="visual evidence " * 30,
+                    image_index=1,
+                ),
+            ),
+        )
+
+        drafts = build_chunk_drafts(document, chunk_size=96)
+        table_drafts = [draft for draft in drafts if draft.chunk_type == "table"]
+        figure_drafts = [draft for draft in drafts if draft.chunk_type == "figure"]
+
+        self.assertGreater(len(table_drafts), 1)
+        self.assertTrue(all(draft.content.startswith(header) for draft in table_drafts))
+        self.assertTrue(all(len(draft.content) <= 96 for draft in table_drafts))
+        self.assertTrue(all(len(draft.embedding_text) <= 96 for draft in table_drafts))
+        self.assertEqual(len(figure_drafts), 1)
+        self.assertLessEqual(len(figure_drafts[0].content), 96)
+        self.assertLessEqual(len(figure_drafts[0].embedding_text), 96)
+        self.assertEqual(figure_drafts[0].asset_filename, asset.filename)
 
     def test_pdf_chunks_keep_table_rows_and_join_figure_with_vision(self):
         table_header = "| System | Result |\n| --- | --- |"

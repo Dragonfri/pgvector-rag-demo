@@ -44,6 +44,7 @@ def _remove_html_comments(text: str) -> str:
         parts.append(text[position:start])
         end = text.find("-->", start + 4)
         if end < 0:
+            parts.append(text[start:])
             break
         position = end + 3
     return "".join(parts)
@@ -77,7 +78,7 @@ def _replace_markdown_images(text: str) -> str:
             continue
 
         alt_end = _find_closing_delimiter(text, position + 1, "[", "]")
-        if alt_end < 0:
+        if alt_end < 0 or alt_end > _line_end(text, position + 1):
             parts.append(text[position])
             position += 1
             continue
@@ -90,10 +91,18 @@ def _replace_markdown_images(text: str) -> str:
         image_end = alt_end + 1
         if suffix_start < len(text) and text[suffix_start] == "(":
             destination_end = _find_parenthesized_destination(text, suffix_start)
-            image_end = destination_end + 1 if destination_end >= 0 else _line_end(text, suffix_start)
+            if destination_end < 0:
+                parts.append(text[position])
+                position += 1
+                continue
+            image_end = destination_end + 1
         elif suffix_start < len(text) and text[suffix_start] == "[":
             reference_end = _find_closing_delimiter(text, suffix_start, "[", "]")
-            image_end = reference_end + 1 if reference_end >= 0 else _line_end(text, suffix_start)
+            if reference_end < 0 or reference_end > _line_end(text, suffix_start):
+                parts.append(text[position])
+                position += 1
+                continue
+            image_end = reference_end + 1
 
         if _has_odd_escape_before(text, position) and parts and parts[-1] == "\\":
             parts.pop()
@@ -114,6 +123,8 @@ def _find_closing_delimiter(
     position = start + 1
     while position < len(text):
         character = text[position]
+        if character in "\r\n":
+            return -1
         if character == "\\":
             position += 2
             continue
@@ -134,6 +145,8 @@ def _find_parenthesized_destination(text: str, start: int) -> int:
     position = start + 1
     while position < len(text):
         character = text[position]
+        if character in "\r\n":
+            return -1
         if character == "\\":
             position += 2
             continue
@@ -332,18 +345,21 @@ def _build_pdf_drafts(
                 if sanitized_content:
                     content_parts.append(sanitized_content)
         content = "\n\n".join(content_parts)
+        fallback = f"Figure asset on page {page}, image {image_index or 0}."
         if not content:
-            continue
-        embedding_parts = [text_context.get(page, "")]
+            content = fallback
+        embedding_parts = list(content_parts)
         caption = sanitize_rag_text(figure.caption) if figure and figure.caption else ""
         if caption and not _GENERIC_FIGURE_CAPTION.fullmatch(caption):
             embedding_parts.append(caption)
-        embedding_parts.extend(content_parts)
+        embedding_parts.append(text_context.get(page, ""))
         embedding_text = _embedding_text("\n\n".join(embedding_parts))
         if not embedding_text:
-            fallback = f"Figure asset on page {page}, image {image_index or 0}."
-            content = "\n\n".join((content, fallback))
+            if fallback not in content:
+                content = "\n\n".join((content, fallback))
             embedding_text = fallback
+        content = _bounded_text(content, chunk_size)
+        embedding_text = _bounded_text(embedding_text, chunk_size)
         drafts.append(
             RagChunkDraft(
                 content=content,
@@ -364,13 +380,17 @@ def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDr
         return _build_text_drafts(sanitized_content, chunk_size, 0, chunk_type="table", page=element.page)
 
     header = lines[:2]
-    rows = lines[2:]
+    rows = [
+        fragment
+        for row in lines[2:]
+        for fragment in _split_oversized_table_row(header, row, chunk_size)
+    ]
     if not rows:
-        content = "\n".join(header)
+        content = _bounded_text("\n".join(header), chunk_size)
         return [
             RagChunkDraft(
                 content,
-                _table_embedding_text(header[0], ()),
+                _bounded_text(_table_embedding_text(header[0], ()), chunk_size),
                 "table",
                 page=element.page,
             )
@@ -380,12 +400,15 @@ def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDr
     current_rows: list[str] = []
     for row in rows:
         candidate = "\n".join((*header, *current_rows, row))
-        if current_rows and len(candidate) > chunk_size:
+        candidate_embedding = _table_embedding_text(header[0], [*current_rows, row])
+        if current_rows and (
+            len(candidate) > chunk_size or len(candidate_embedding) > chunk_size
+        ):
             content = "\n".join((*header, *current_rows))
             drafts.append(
                 RagChunkDraft(
                     content,
-                    _table_embedding_text(header[0], current_rows),
+                    _bounded_text(_table_embedding_text(header[0], current_rows), chunk_size),
                     "table",
                     page=element.page,
                 )
@@ -398,12 +421,56 @@ def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDr
     drafts.append(
         RagChunkDraft(
             content,
-            _table_embedding_text(header[0], current_rows),
+            _bounded_text(_table_embedding_text(header[0], current_rows), chunk_size),
             "table",
             page=element.page,
         )
     )
     return drafts
+
+
+def _split_oversized_table_row(
+    header: list[str],
+    row: str,
+    chunk_size: int,
+) -> list[str]:
+    prefix = "\n".join(header) + "\n"
+    if len(prefix) + len(row) <= chunk_size:
+        return [row]
+
+    cells = _markdown_table_cells(row)
+    if not cells:
+        return _split_overlong_text(row, max(1, chunk_size - len(prefix)))
+
+    row_overhead = 3 * len(cells) + 1
+    headers = _markdown_table_cells(header[0])
+    embedding_overhead = sum(
+        len(headers[index] if index < len(headers) and headers[index] else f"Column {index + 1}") + 2
+        for index in range(len(cells))
+    ) + (2 * max(0, len(cells) - 1))
+    payload_budget = min(
+        chunk_size - len(prefix) - row_overhead,
+        chunk_size - embedding_overhead,
+    )
+    if payload_budget < len(cells):
+        return _split_overlong_text(row, max(1, chunk_size - len(prefix)))
+
+    cell_budget = max(1, payload_budget // len(cells))
+    cell_fragments = [
+        _split_overlong_text(cell, cell_budget) or [""]
+        for cell in cells
+    ]
+    fragments: list[str] = []
+    for index in range(max(len(parts) for parts in cell_fragments)):
+        values = [parts[index] if index < len(parts) else "" for parts in cell_fragments]
+        fragments.append("| " + " | ".join(values) + " |")
+    return fragments
+
+
+def _bounded_text(text: str, chunk_size: int) -> str:
+    if len(text) <= chunk_size:
+        return text
+    return _split_overlong_text(text, chunk_size)[0]
 
 
 def _table_embedding_text(header_row: str, rows: tuple[str, ...] | list[str]) -> str:

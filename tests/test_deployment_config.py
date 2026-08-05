@@ -61,6 +61,10 @@ class DeploymentConfigTest(unittest.TestCase):
                 '$env:RAG_RUN_INTEGRATION = "1"',
             ):
                 self.assertIn(required_setting, document)
+            self.assertIn(
+                "docker compose -p $env:RAG_INTEGRATION_PROJECT up -d --wait rag-postgres",
+                document,
+            )
             self.assertIn("15432", document)
             self.assertIn("실패", document)
 

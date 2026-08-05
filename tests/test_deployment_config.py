@@ -62,6 +62,10 @@ class DeploymentConfigTest(unittest.TestCase):
             "docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo "
             "-f /docker-entrypoint-initdb.d/002_structured_chunks.sql"
         )
+        external_transmission_notice = {
+            "README": "선택된 검색 그림은 구성된 LLM 제공자에게 외부 전송될 수 있습니다.",
+            "spec": "선택된 검색 그림은 구성된 LLM 제공자에게 외부 전송될 수 있다.",
+        }
         for document_name, document in (("README", readme), ("spec", spec)):
             with self.subTest(document=document_name):
                 for text in (
@@ -70,9 +74,11 @@ class DeploymentConfigTest(unittest.TestCase):
                     "RAG_CHAT_ATTACH_IMAGES",
                     "RAG_CHAT_MAX_IMAGES",
                     "RAG_CHAT_MAX_IMAGE_SIDE",
+                    "RAG_CHAT_ALLOW_CUSTOM_VISION",
                     migration_command,
                     "기존 문서는 다시 업로드",
                     "선택된 검색 그림만 LLM",
+                    external_transmission_notice[document_name],
                 ):
                     self.assertIn(text, document)
 

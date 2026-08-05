@@ -18,16 +18,28 @@ def _integration_embedding(_: str) -> list[float]:
     return [1.0] + [0.0] * 1535
 
 
-def _pdf_with_embedded_image() -> bytes:
-    import fitz
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
     from PIL import Image
 
     image_buffer = BytesIO()
-    Image.new("RGB", (1, 1), color=(20, 120, 220)).save(image_buffer, format="PNG")
+    Image.new("RGB", (1, 1), color=color).save(image_buffer, format="PNG")
+    return image_buffer.getvalue()
+
+
+def _pdf_with_embedded_images() -> bytes:
+    import fitz
+
     document = fitz.open()
     page = document.new_page()
     page.insert_text((72, 72), "Integration evidence for pgvector retrieval.")
-    page.insert_image(fitz.Rect(72, 100, 92, 120), stream=image_buffer.getvalue())
+    page.insert_image(
+        fitz.Rect(72, 100, 92, 120),
+        stream=_png_bytes((20, 120, 220)),
+    )
+    page.insert_image(
+        fitz.Rect(100, 100, 120, 120),
+        stream=_png_bytes((220, 80, 20)),
+    )
     raw_bytes = document.tobytes()
     document.close()
     return raw_bytes
@@ -101,7 +113,7 @@ def _cleanup_test_user_documents(user_uuid: str, asset_root: Path) -> list[str]:
 
 class _FakeVisionAnalyzer:
     def __init__(self):
-        self.figure_payloads: list[bytes] = []
+        self.figure_payloads: dict[tuple[int, int], bytes] = {}
 
     def analyze_figure(
         self,
@@ -114,7 +126,10 @@ class _FakeVisionAnalyzer:
             raise AssertionError("Fake Vision must receive the extracted image bytes.")
         if not content_type.startswith("image/"):
             raise AssertionError("Fake Vision must receive an image content type.")
-        self.figure_payloads.append(image_bytes)
+        position = (page, image_index)
+        if position in self.figure_payloads:
+            raise AssertionError("Fake Vision must receive each figure exactly once.")
+        self.figure_payloads[position] = image_bytes
         return VisionResult(
             kind="chart",
             description=f"Controlled visual evidence on page {page}, image {image_index}.",
@@ -273,7 +288,7 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                             files={
                                 "file": (
                                     "integration.pdf",
-                                    _pdf_with_embedded_image(),
+                                    _pdf_with_embedded_images(),
                                     "application/pdf",
                                 )
                             },
@@ -282,6 +297,7 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                         document_id = upload_response.json()["document"]["document_id"]
                         self.assertTrue((asset_root / document_id).is_dir())
                         self.assertTrue(any((asset_root / document_id).iterdir()))
+                        self.assertEqual(len(fake_vision.figure_payloads), 2)
 
                         documents_response = client.get(
                             "/rags/documents",
@@ -306,38 +322,52 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                         )
                         self.assertEqual(search_response.status_code, 200, search_response.text)
                         sources = search_response.json()["chunks"]
-                        figure_source = next(
+                        figure_sources = [
                             source for source in sources if source["chunk_type"] == "figure"
+                        ]
+                        self.assertEqual(len(figure_sources), 2)
+                        self.assertEqual(
+                            {
+                                (source["page"], source["image_index"])
+                                for source in figure_sources
+                            },
+                            set(fake_vision.figure_payloads),
                         )
-                        self.assertEqual(figure_source["document_id"], document_id)
-                        self.assertIsNotNone(figure_source["page"])
-                        self.assertIsNotNone(figure_source["image_index"])
-                        self.assertIsNotNone(figure_source["asset_filename"])
+                        for figure_source in figure_sources:
+                            with self.subTest(figure_source=figure_source["chunk_id"]):
+                                self.assertEqual(figure_source["document_id"], document_id)
+                                self.assertIsNotNone(figure_source["page"])
+                                self.assertIsNotNone(figure_source["image_index"])
+                                self.assertIsNotNone(figure_source["asset_filename"])
 
                         connection = rag_db.get_rag_db_connection()
                         cursor = connection.cursor()
                         try:
                             cursor.execute(
                                 """
-                                SELECT chunk_type, asset_filename, embedding_text
+                                SELECT chunk_type, asset_filename, embedding_text, page, image_index
                                 FROM rag_chunks
                                 WHERE document_id = %s::uuid
                                   AND chunk_type = 'figure'
                                 """,
                                 (document_id,),
                             )
-                            figure_row = cursor.fetchone()
+                            figure_rows = cursor.fetchall()
                         finally:
                             cursor.close()
                             connection.close()
 
-                        self.assertIsNotNone(figure_row)
-                        chunk_type, asset_filename, embedding_text = figure_row
-                        self.assertEqual(chunk_type, "figure")
-                        self.assertIsNotNone(asset_filename)
-                        self.assertIn("Controlled visual evidence", embedding_text)
-                        self.assertNotIn("<!--", embedding_text)
-                        self.assertNotIn("![", embedding_text)
+                        self.assertEqual(len(figure_rows), 2)
+                        asset_filenames = set()
+                        for chunk_type, asset_filename, embedding_text, page, image_index in figure_rows:
+                            with self.subTest(asset_filename=asset_filename):
+                                self.assertEqual(chunk_type, "figure")
+                                self.assertIsNotNone(asset_filename)
+                                self.assertIn("Controlled visual evidence", embedding_text)
+                                self.assertNotIn("<!--", embedding_text)
+                                self.assertNotIn("![", embedding_text)
+                                self.assertIn((page, image_index), fake_vision.figure_payloads)
+                                asset_filenames.add(asset_filename)
 
                         chat_response = client.post(
                             "/rags/chat",
@@ -345,14 +375,30 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                         )
                         self.assertEqual(chat_response.status_code, 200, chat_response.text)
                         self.assertEqual(chat_response.json()["chat"], "controlled integration answer")
-                        self.assertTrue(
-                            any(
-                                source["chunk_type"] == "figure"
-                                and source["asset_filename"] == asset_filename
-                                for source in chat_response.json()["sources"]
-                            )
+                        chat_figure_sources = [
+                            source
+                            for source in chat_response.json()["sources"]
+                            if source["chunk_type"] == "figure"
+                        ]
+                        self.assertEqual(len(chat_figure_sources), 2)
+                        self.assertEqual(
+                            {source["asset_filename"] for source in chat_figure_sources},
+                            asset_filenames,
                         )
-                        self.assertEqual(fake_chat.image_payloads, fake_vision.figure_payloads)
+                        selected_source = chat_figure_sources[0]
+                        selected_position = (
+                            selected_source["page"],
+                            selected_source["image_index"],
+                        )
+                        expected_payload = fake_vision.figure_payloads[selected_position]
+                        excluded_payloads = [
+                            payload
+                            for position, payload in fake_vision.figure_payloads.items()
+                            if position != selected_position
+                        ]
+                        self.assertEqual(fake_chat.image_payloads, [expected_payload])
+                        for payload in excluded_payloads:
+                            self.assertNotIn(payload, fake_chat.image_payloads)
                 except BaseException as exc:
                     test_error = exc
                     raise

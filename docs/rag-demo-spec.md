@@ -95,7 +95,7 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 - LLM 문맥은 `RAG_CONTEXT_MAX_CHARS=3000`으로 자른다. 이 한도 때문에 청크 중간이 잘릴 수 있다.
 - 시스템 프롬프트는 검색된 참고 문맥을 우선 사용하고, 문맥에 없는 내용은 추측하지 말며, 답변을 한국어로 간결하게 작성하도록 지시한다.
 - `/rags/search`와 `/rags/chat`의 `sources`는 청크 본문과 함께 `chunk_type`, 페이지와 이미지 메타데이터, `asset_filename`을 반환한다.
-- `RAG_CHAT_ATTACH_IMAGES=true`이면 `chunk_type=figure`인 검색 결과 중 선택된 검색 그림만 LLM에 전송한다. 기본값은 OpenAI의 정확한 HTTPS 호스트에서만 전송하고, 다른 호환 서버는 `RAG_CHAT_ALLOW_CUSTOM_VISION=true`를 명시해야 한다.
+- `RAG_CHAT_ATTACH_IMAGES=true`이면 `chunk_type=figure`인 검색 결과 중 선택된 검색 그림만 LLM에 전송한다. 기본값은 OpenAI의 정확한 HTTPS 호스트에서만 전송하고, 다른 호환 서버는 `RAG_CHAT_ALLOW_CUSTOM_VISION=true`를 명시해야 한다. 선택된 검색 그림은 구성된 LLM 제공자에게 외부 전송될 수 있다.
 - 첨부할 그림 수는 `RAG_CHAT_MAX_IMAGES=3`, 긴 변은 `RAG_CHAT_MAX_IMAGE_SIDE=2048`로 제한한다. 그림 바이트는 모델 요청에서 data URL이 되므로, 검색 결과가 아닌 자산이나 원본 PDF는 전송하지 않는다.
 
 `LLM_BASE_URL`이 `https` 스킴과 정확히 `api.openai.com` 호스트를 모두 만족하면 `max_completion_tokens`를 사용한다. 그 밖의 OpenAI 호환 서버에는 `max_tokens`를 사용한다.

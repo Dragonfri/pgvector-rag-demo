@@ -50,9 +50,10 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 ## 5. 청킹과 임베딩
 
 - `RAG_CHUNK_SIZE=1000`은 바이트나 토큰이 아닌 Python 문자 수 기준이다.
-- `RAG_CHUNK_OVERLAP=200`이면 다음 청크는 이전 청크의 마지막 200문자를 포함한다.
-- 기본 이동 간격은 800문자다.
-- 현재 청커는 제목, 문단, 문장 경계를 인식하지 않는 단순 문자 분할 방식이다.
+- TXT와 Markdown, PDF 본문과 OCR 요소는 문장 경계에서 나누며, `RAG_CHUNK_OVERLAP_SENTENCES=1`은 다음 청크에 이전 청크의 마지막 문장을 문장 단위 overlap으로 포함한다.
+- PDF 표는 `chunk_type=table`로 저장하며, 분할된 각 청크에 표 머리글을 유지한다.
+- PDF 그림과 Vision 결과는 `chunk_type=figure` 하나로 합친다. `page`, `image_index`, `asset_filename`으로 그림 자산을 연결하고, 같은 페이지의 본문과 비일반 그림 제목, Vision 설명을 검색 문맥에 사용한다.
+- `embedding_text`는 임베딩 전용 정제 텍스트다. Markdown 이미지의 URL, `<!-- ... -->` HTML 메타데이터와 일반적인 그림 제목을 제외해 표시용 식별자가 의미 기반 검색을 왜곡하지 않게 한다.
 - 기본 임베딩 모델은 OpenAI `text-embedding-3-small`이다.
 - 임베딩 차원은 1536이며 DB의 `embedding` 열은 `vector(1536)`으로 고정되어 있다.
 - 문서 업로드 시 각 청크에 대해 임베딩 API를 순차 호출한다.
@@ -67,7 +68,7 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 
 ### `rag_chunks`
 
-청크 ID, 문서 ID, 청크 순번, 청크 본문, 1536차원 임베딩, 생성 시각을 저장한다. 코사인 거리 검색용 IVFFlat 인덱스를 사용한다. 문서가 삭제되면 연결된 청크는 `ON DELETE CASCADE`로 삭제되지만, 현재 문서 삭제 API는 제공하지 않는다.
+청크 ID, 문서 ID, 청크 순번, 청크 본문, `embedding_text`, `chunk_type`, `page`, `image_index`, `asset_filename`, 1536차원 임베딩, 생성 시각을 저장한다. 코사인 거리 검색용 IVFFlat 인덱스를 사용한다. 문서가 삭제되면 연결된 청크는 `ON DELETE CASCADE`로 삭제되지만, 현재 문서 삭제 API는 제공하지 않는다.
 
 ### 로컬 이미지 자산
 
@@ -93,6 +94,9 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 - similarity threshold와 reranker는 없다. 관련성이 낮은 청크도 상위 결과에 포함될 수 있다.
 - LLM 문맥은 `RAG_CONTEXT_MAX_CHARS=3000`으로 자른다. 이 한도 때문에 청크 중간이 잘릴 수 있다.
 - 시스템 프롬프트는 검색된 참고 문맥을 우선 사용하고, 문맥에 없는 내용은 추측하지 말며, 답변을 한국어로 간결하게 작성하도록 지시한다.
+- `/rags/search`와 `/rags/chat`의 `sources`는 청크 본문과 함께 `chunk_type`, 페이지와 이미지 메타데이터, `asset_filename`을 반환한다.
+- `RAG_CHAT_ATTACH_IMAGES=true`이면 `chunk_type=figure`인 검색 결과 중 선택된 검색 그림만 LLM에 전송한다. 기본값은 OpenAI의 정확한 HTTPS 호스트에서만 전송하고, 다른 호환 서버는 `RAG_CHAT_ALLOW_CUSTOM_VISION=true`를 명시해야 한다.
+- 첨부할 그림 수는 `RAG_CHAT_MAX_IMAGES=3`, 긴 변은 `RAG_CHAT_MAX_IMAGE_SIDE=2048`로 제한한다. 그림 바이트는 모델 요청에서 data URL이 되므로, 검색 결과가 아닌 자산이나 원본 PDF는 전송하지 않는다.
 
 `LLM_BASE_URL`이 `https` 스킴과 정확히 `api.openai.com` 호스트를 모두 만족하면 `max_completion_tokens`를 사용한다. 그 밖의 OpenAI 호환 서버에는 `max_tokens`를 사용한다.
 
@@ -155,9 +159,13 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 | `LLM_MAX_TOKENS` | `768` | 최대 출력 토큰 수 |
 | `LLM_TEMPERATURE` | `0.2` | 답변 생성 temperature |
 | `RAG_CHUNK_SIZE` | `1000` | 청크 문자 수 |
-| `RAG_CHUNK_OVERLAP` | `200` | 청크 중복 문자 수 |
+| `RAG_CHUNK_OVERLAP_SENTENCES` | `1` | 다음 청크에 포함할 이전 청크 마지막 문장 수 |
 | `RAG_TOP_K` | `5` | 기본 검색 청크 수 |
 | `RAG_CONTEXT_MAX_CHARS` | `3000` | LLM 참고 문맥 최대 문자 수 |
+| `RAG_CHAT_ATTACH_IMAGES` | `true` | 검색된 그림을 채팅 모델에 첨부할지 여부 |
+| `RAG_CHAT_MAX_IMAGES` | `3` | 채팅 한 요청에 첨부할 최대 그림 수 |
+| `RAG_CHAT_MAX_IMAGE_SIDE` | `2048` | 첨부 전에 축소하는 최대 긴 변(px) |
+| `RAG_CHAT_ALLOW_CUSTOM_VISION` | `false` | OpenAI가 아닌 호환 LLM에 그림 전송을 명시적으로 허용 |
 | `RAG_ASSET_DIR` | `data/rag-assets` | 추출 이미지 저장 위치 |
 | `RAG_OCR_ENABLED` | `true` | 저텍스트 페이지 렌더링과 OCR 활성화 |
 | `RAG_VISION_ENABLED` | `true` | 선별 이미지 Vision 분석 활성화 |
@@ -186,7 +194,7 @@ API 키와 DB 비밀번호는 Git에 저장하지 않는다. `.env` 또는 현�
 - 문서 목록, 검색, 미리보기는 `user_uuid`를 이용하지만 인증이나 권한 검증은 하지 않는다.
 - 이미지 조회 경로는 현재 사용자 검증 없이 문서 UUID와 파일 이름으로 접근한다.
 - 파일 크기 제한, 악성 파일 검사, API rate limit, 업로드 중복 제거가 없다.
-- OpenAI OCR/Vision에는 선별된 PDF 페이지와 이미지가, OpenAI 또는 호환 LLM에는 문서 원문 일부가 전송될 수 있으므로 민감 문서의 외부 전송 정책을 먼저 정해야 한다.
+- OpenAI OCR/Vision에는 선별된 PDF 페이지와 이미지가, OpenAI 또는 호환 LLM에는 문서 원문 일부가 전송될 수 있다. 채팅 이미지 첨부를 켠 경우에도 선택된 검색 그림만 LLM에 전송하므로, 민감 문서의 외부 전송 정책을 먼저 정해야 한다.
 - DB 비밀번호와 API 키는 운영 환경에서 secret manager로 관리해야 한다.
 
 ## 11. PDF OCR과 Vision
@@ -288,13 +296,21 @@ python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
 
 별도 PowerShell에서 `http://127.0.0.1:8000/demo/rag`를 열고 문서 업로드, 검색, 채팅, Markdown 미리보기를 확인한다. 전체 컨테이너 실행은 `docker compose up -d --build`, 테스트는 `python -m unittest discover -s tests -v`, 종료는 `docker compose down`을 사용한다.
 
-실제 PostgreSQL을 검증하는 opt-in 통합 테스트는 `docker compose up -d rag-postgres`로 DB를 실행한 뒤 `RAG_RUN_INTEGRATION=1` 상태에서 다음과 같이 실행한다. 테스트는 OpenAI를 호출하지 않고 결정적인 가짜 임베딩과 채팅 함수를 사용하며, 생성한 DB 행과 이미지 자산을 종료 전에 삭제한다.
+실제 PostgreSQL을 검증하는 opt-in 통합 테스트는 사용 중인 8000/15432 서비스와 분리된 26432 포트, `rag-structured-integration` Compose 프로젝트에서 실행한다. 테스트는 OpenAI를 호출하지 않고 결정적인 fake embedding, fake Vision 분석기, 메시지의 이미지 바이트를 검증하는 fake chat completion을 사용하며, 생성한 DB 행과 이미지 자산을 종료 전에 삭제한다.
 
 ```powershell
+$env:RAG_DB_PORT = "26432"
+$env:RAG_DB_PASSWORD = "rag-structured-integration-password"
 $env:RAG_RUN_INTEGRATION = "1"
-python -m unittest tests.test_rag_integration -v
+docker compose -p rag-structured-integration up -d rag-postgres
+.\.venv\Scripts\python.exe -m unittest tests.test_rag_integration.RagPostgresqlIntegrationTest -v
+docker compose -p rag-structured-integration down -v --remove-orphans
 Remove-Item Env:RAG_RUN_INTEGRATION
+Remove-Item Env:RAG_DB_PASSWORD
+Remove-Item Env:RAG_DB_PORT
 ```
+
+위 PowerShell 설정은 `RAG_RUN_INTEGRATION=1`로 opt-in 하는 것과 같다.
 
 실제 OpenAI Vision 검증은 기본 discover에서 건너뛰는 opt-in live test다. `RAG_RUN_VISION_INTEGRATION=1`을 명시한 경우에만 한 페이지·한 이미지 수준의 제한된 실제 호출을 실행한다. 이 테스트는 실제 API 비용과 네트워크 지연을 발생시키므로 사용자가 비용 발생과 외부 전송에 명시적으로 동의한 경우에만 별도로 실행한다. 자연어 문장 전체를 고정 비교하지 않고 결과 종류와 비어 있지 않은 OCR 내용만 확인한다.
 
@@ -303,3 +319,13 @@ $env:RAG_RUN_VISION_INTEGRATION = "1"
 python -m unittest tests.test_rag_vision_live -v
 Remove-Item Env:RAG_RUN_VISION_INTEGRATION
 ```
+
+## 13. 기존 DB migration과 재업로드
+
+기존 PostgreSQL 볼륨은 컨테이너가 다시 시작되어도 init 스크립트를 자동 적용하지 않는다. 실행 중인 `rag-postgres`에 구조화 청크 열을 추가할 때는 다음 명령을 사용한다.
+
+```powershell
+docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -f /docker-entrypoint-initdb.d/002_structured_chunks.sql
+```
+
+DB 사용자나 이름을 기본값과 다르게 구성했으면 `rag_demo` 자리를 `.env`의 `RAG_DB_USER`, `RAG_DB_NAME`으로 바꾼다. migration은 기존 행을 구조화 청크로 변환하지 않으므로, 기존 문서는 다시 업로드해야 `embedding_text`, `chunk_type`, 페이지와 그림 자산 메타데이터가 생성된다. 애플리케이션 시작 시 migration을 자동 실행하거나 기존 문서를 자동 재처리하지 않는다.

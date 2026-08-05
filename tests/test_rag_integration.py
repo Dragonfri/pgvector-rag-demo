@@ -1,3 +1,4 @@
+import base64
 from io import BytesIO
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock, call, patch
 import db.rag as rag_db
 from server import app
 from util.rag_assets import delete_document_assets
+from util.rag_vision import VisionResult
 
 
 def _integration_embedding(_: str) -> list[float]:
@@ -95,6 +97,51 @@ def _cleanup_test_user_documents(user_uuid: str, asset_root: Path) -> list[str]:
     if cleanup_error is not None:
         raise cleanup_error
     return document_ids
+
+
+class _FakeVisionAnalyzer:
+    def __init__(self):
+        self.figure_payloads: list[bytes] = []
+
+    def analyze_figure(
+        self,
+        image_bytes: bytes,
+        content_type: str,
+        page: int,
+        image_index: int,
+    ) -> VisionResult:
+        if not image_bytes:
+            raise AssertionError("Fake Vision must receive the extracted image bytes.")
+        if not content_type.startswith("image/"):
+            raise AssertionError("Fake Vision must receive an image content type.")
+        self.figure_payloads.append(image_bytes)
+        return VisionResult(
+            kind="chart",
+            description=f"Controlled visual evidence on page {page}, image {image_index}.",
+        )
+
+
+class _FakeChatCompletion:
+    def __init__(self):
+        self.image_payloads: list[bytes] = []
+
+    def create(self, messages: list[dict[str, object]]) -> str:
+        content = messages[1]["content"]
+        if not isinstance(content, list):
+            raise AssertionError("Retrieved figure input must use multimodal message content.")
+
+        image_parts = [part for part in content if part.get("type") == "image_url"]
+        if len(image_parts) != 1:
+            raise AssertionError("Only the selected retrieved figure must be attached.")
+
+        image_url = image_parts[0]["image_url"]
+        if not isinstance(image_url, dict):
+            raise AssertionError("Retrieved figure must use an image URL payload.")
+        data_url = image_url.get("url")
+        if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
+            raise AssertionError("Retrieved figure must be encoded as an image data URL.")
+        self.image_payloads.append(base64.b64decode(data_url.split(",", 1)[1]))
+        return "controlled integration answer"
 
 
 class RagIntegrationCleanupTest(unittest.TestCase):
@@ -186,19 +233,37 @@ class RagIntegrationCleanupTest(unittest.TestCase):
     "set RAG_RUN_INTEGRATION=1 to run PostgreSQL integration tests",
 )
 class RagPostgresqlIntegrationTest(unittest.TestCase):
-    def test_upload_search_preview_and_chat_use_real_postgresql_and_cleanup_assets(self):
+    def test_upload_search_preview_and_chat_keep_structured_figure_metadata_and_attach_it(self):
         from starlette.testclient import TestClient
 
         user_uuid = f"integration-{uuid.uuid4()}"
         title = "Integration PDF"
         test_error: BaseException | None = None
+        fake_vision = _FakeVisionAnalyzer()
+        fake_chat = _FakeChatCompletion()
 
         with TemporaryDirectory() as temporary_directory:
             asset_root = Path(temporary_directory) / "assets"
             with (
-                patch.dict(os.environ, {"RAG_ASSET_DIR": str(asset_root)}, clear=False),
+                patch.dict(
+                    os.environ,
+                    {
+                        "RAG_ASSET_DIR": str(asset_root),
+                        "RAG_OCR_ENABLED": "false",
+                        "RAG_VISION_ENABLED": "true",
+                        "RAG_VISION_MIN_IMAGE_SIDE": "1",
+                        "RAG_VISION_MIN_IMAGE_AREA": "1",
+                        "RAG_CHAT_ATTACH_IMAGES": "true",
+                        "RAG_CHAT_MAX_IMAGES": "1",
+                        "RAG_CHAT_MAX_IMAGE_SIDE": "2048",
+                        "LLM_BASE_URL": "https://api.openai.com/v1",
+                    },
+                    clear=False,
+                ),
+                patch("server.load_dotenv"),
+                patch("util.rag_ingestion.OpenAIVisionAnalyzer", return_value=fake_vision),
                 patch("routers.rags.create_embedding", side_effect=_integration_embedding),
-                patch("routers.rags.create_chat_completion", return_value="controlled integration answer"),
+                patch("routers.rags.create_chat_completion", side_effect=fake_chat.create),
             ):
                 try:
                     with TestClient(app) as client:
@@ -237,18 +302,57 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
 
                         search_response = client.post(
                             "/rags/search",
-                            json={"user_uuid": user_uuid, "query": "integration evidence", "top_k": 1},
+                            json={"user_uuid": user_uuid, "query": "integration evidence", "top_k": 5},
                         )
                         self.assertEqual(search_response.status_code, 200, search_response.text)
-                        self.assertEqual(search_response.json()["chunks"][0]["document_id"], document_id)
+                        sources = search_response.json()["chunks"]
+                        figure_source = next(
+                            source for source in sources if source["chunk_type"] == "figure"
+                        )
+                        self.assertEqual(figure_source["document_id"], document_id)
+                        self.assertIsNotNone(figure_source["page"])
+                        self.assertIsNotNone(figure_source["image_index"])
+                        self.assertIsNotNone(figure_source["asset_filename"])
+
+                        connection = rag_db.get_rag_db_connection()
+                        cursor = connection.cursor()
+                        try:
+                            cursor.execute(
+                                """
+                                SELECT chunk_type, asset_filename, embedding_text
+                                FROM rag_chunks
+                                WHERE document_id = %s::uuid
+                                  AND chunk_type = 'figure'
+                                """,
+                                (document_id,),
+                            )
+                            figure_row = cursor.fetchone()
+                        finally:
+                            cursor.close()
+                            connection.close()
+
+                        self.assertIsNotNone(figure_row)
+                        chunk_type, asset_filename, embedding_text = figure_row
+                        self.assertEqual(chunk_type, "figure")
+                        self.assertIsNotNone(asset_filename)
+                        self.assertIn("Controlled visual evidence", embedding_text)
+                        self.assertNotIn("<!--", embedding_text)
+                        self.assertNotIn("![", embedding_text)
 
                         chat_response = client.post(
                             "/rags/chat",
-                            json={"user_uuid": user_uuid, "question": "What is the evidence?", "top_k": 1},
+                            json={"user_uuid": user_uuid, "question": "What is the evidence?", "top_k": 5},
                         )
                         self.assertEqual(chat_response.status_code, 200, chat_response.text)
                         self.assertEqual(chat_response.json()["chat"], "controlled integration answer")
-                        self.assertEqual(chat_response.json()["sources"][0]["document_id"], document_id)
+                        self.assertTrue(
+                            any(
+                                source["chunk_type"] == "figure"
+                                and source["asset_filename"] == asset_filename
+                                for source in chat_response.json()["sources"]
+                            )
+                        )
+                        self.assertEqual(fake_chat.image_payloads, fake_vision.figure_payloads)
                 except BaseException as exc:
                     test_error = exc
                     raise

@@ -54,6 +54,36 @@ class DeploymentConfigTest(unittest.TestCase):
         self.assertIn(command, readme)
         self.assertIn(command, spec)
 
+    def test_docs_describe_structured_multimodal_retrieval_and_existing_db_migration(self):
+        readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        spec = (PROJECT_ROOT / "docs" / "rag-demo-spec.md").read_text(encoding="utf-8")
+
+        migration_command = (
+            "docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo "
+            "-f /docker-entrypoint-initdb.d/002_structured_chunks.sql"
+        )
+        for document_name, document in (("README", readme), ("spec", spec)):
+            with self.subTest(document=document_name):
+                for text in (
+                    "chunk_type",
+                    "embedding_text",
+                    "RAG_CHAT_ATTACH_IMAGES",
+                    "RAG_CHAT_MAX_IMAGES",
+                    "RAG_CHAT_MAX_IMAGE_SIDE",
+                    migration_command,
+                    "기존 문서는 다시 업로드",
+                    "선택된 검색 그림만 LLM",
+                ):
+                    self.assertIn(text, document)
+
+        self.assertIn("문장 단위 overlap", readme)
+        self.assertIn("RAG_CHUNK_OVERLAP_SENTENCES", readme)
+        self.assertIn("RAG_CHUNK_OVERLAP_SENTENCES", spec)
+        self.assertNotIn("| `RAG_CHUNK_OVERLAP` |", spec)
+        self.assertIn("URL, HTML 메타데이터", readme)
+        self.assertIn("sources", spec)
+        self.assertIn("페이지와 이미지 메타데이터", spec)
+
     def test_example_includes_pdf_ocr_and_vision_defaults(self):
         env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
 

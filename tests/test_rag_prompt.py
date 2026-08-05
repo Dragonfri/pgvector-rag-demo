@@ -37,6 +37,26 @@ class RagPromptTest(unittest.TestCase):
         self.assertIn("값", DEFAULT_RAG_SYSTEM_PROMPT)
         self.assertIn("추측하지", DEFAULT_RAG_SYSTEM_PROMPT)
 
+    def test_default_prompt_prioritizes_document_caption_over_ai_image_analysis(self):
+        messages = build_rag_messages(
+            "무엇을 보여줘?",
+            [{"content": "Caption: 원문 설명\nAI 분석: 보조 설명"}],
+        )
+
+        self.assertIn("CAPTION", messages[0]["content"])
+        self.assertIn("AI 이미지 분석보다 우선", messages[0]["content"])
+
+    def test_custom_prompt_still_replaces_caption_priority_default(self):
+        custom_prompt = "문서 문맥만 사용한다."
+
+        messages = build_rag_messages(
+            "무엇을 보여줘?",
+            [{"content": "Caption: 원문 설명"}],
+            system_prompt=custom_prompt,
+        )
+
+        self.assertEqual(messages[0]["content"], custom_prompt)
+
     def test_build_rag_messages_sanitizes_legacy_image_metadata_at_request_boundary(self):
         chunks = [
             {

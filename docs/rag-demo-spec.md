@@ -51,8 +51,10 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 
 - `RAG_CHUNK_SIZE=1000`은 바이트나 토큰이 아닌 Python 문자 수 기준이다.
 - TXT와 Markdown, PDF 본문과 OCR 요소는 문장 경계에서 나누며, `RAG_CHUNK_OVERLAP_SENTENCES=1`은 다음 청크에 이전 청크의 마지막 문장을 문장 단위 overlap으로 포함한다.
-- PDF 표는 `chunk_type=table`로 저장하며, 분할된 각 청크에 표 머리글을 유지한다.
+- PDF 표는 `chunk_type=table`로 저장하며, 분할된 각 청크에 표 머리글과 실제 CAPTION을 반복한다.
 - PDF 그림과 Vision 결과는 `chunk_type=figure` 하나로 합친다. `page`, `image_index`, `asset_filename`으로 그림 자산을 연결하고, 같은 페이지의 본문과 비일반 그림 제목, Vision 설명을 검색 문맥에 사용한다.
+- 이미지·표 CAPTION은 Tagged PDF의 직접 연결된 `Caption`을 먼저 사용한다. 구조 연결이 없으면 객체 위·아래의 가까운 텍스트를 거리와 가로 겹침으로 보수적으로 매칭하고, 후보가 없거나 모호하면 페이지와 이미지/표 순번 fallback을 사용한다.
+- 실제 CAPTION은 `content`와 `embedding_text`의 맨 앞에 두며 Vision 설명보다 먼저 보존한다. 기본 RAG 프롬프트에서도 문서 CAPTION과 AI 이미지 분석이 충돌하면 CAPTION을 우선한다.
 - `content`와 `embedding_text`는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL, `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트와 캡션, OCR/Vision 설명을 유지한다. 저장, 검색 API 출처, LLM 텍스트 문맥 경계에서 같은 정제를 반복한다.
 - 청크 크기보다 긴 한 문장은 공백 경계에서 나누며, 공백 없는 긴 토큰은 청크 크기로 제한해 나눈다. 일반 문장 청크는 직전 청크의 완전한 마지막 문장 하나만 overlap한다.
 - 표 `content`는 읽을 수 있는 Markdown을 유지하고, 표 `embedding_text`는 Markdown 파이프와 구분선이 없는 `열 이름: 값` 행 중심 일반 텍스트다.

@@ -33,7 +33,9 @@ Copy-Item .env.example .env
 
 PDF는 본문, 표, OCR 결과, 그림을 각각 `chunk_type`이 있는 구조화 청크로 저장합니다. 본문과 OCR은 문장 경계에서 나누고, `RAG_CHUNK_OVERLAP_SENTENCES=1`의 기본 문장 단위 overlap은 이전 청크의 마지막 한 문장입니다. 청크 크기보다 긴 한 문장은 안전한 공백에서 나누고, 공백이 없는 긴 토큰은 청크 크기로 제한해 나눕니다. 표의 `content`는 읽을 수 있는 Markdown을 유지하지만 `embedding_text`는 구분선과 파이프가 없는 행 중심 일반 텍스트입니다. 그림 청크는 같은 페이지의 주변 본문, 그림 설명, Vision 결과를 함께 사용해 검색용 `embedding_text`를 만듭니다.
 
-저장되는 `content`와 `embedding_text`에서는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL과 `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트, 캡션, OCR/Vision 설명은 유지합니다. 같은 정제는 DB 저장, 검색 API `sources`, LLM 텍스트 문맥 경계에서 반복 적용되므로 이미지 URL이나 접근 토큰이 DB, API 출처, 텍스트 프롬프트에 포함되지 않습니다. `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 허용된 자산 경로를 별도로 구성할 수 있습니다. 구조화 청크와 `embedding_text`는 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
+이미지와 표의 CAPTION은 Tagged PDF의 명시적 `Caption` 연결을 먼저 사용하고, 연결이 없으면 객체 위·아래의 가까운 텍스트를 좌표로 보수적으로 매칭합니다. 후보가 없거나 모호하면 기존 페이지·이미지/표 순번을 사용합니다. 실제 CAPTION은 이미지의 Vision 설명보다 앞에 저장하며, 분할된 모든 표 청크에도 반복합니다. 기본 RAG 프롬프트는 문서 CAPTION과 AI 이미지 분석이 충돌할 때 CAPTION을 우선합니다.
+
+저장되는 `content`와 `embedding_text`에서는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL과 `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트, 캡션, OCR/Vision 설명은 유지합니다. 같은 정제는 DB 저장, 검색 API `sources`, LLM 텍스트 문맥 경계에서 반복 적용되므로 이미지 URL이나 접근 토큰이 DB, API 출처, 텍스트 프롬프트에 포함되지 않습니다. `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 허용된 자산 경로를 별도로 구성할 수 있습니다. 구조화 청크, `embedding_text`, CAPTION 연결은 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
 
 검색된 그림을 채팅 모델에 첨부하는 기능은 다음 환경 변수로 제어합니다.
 

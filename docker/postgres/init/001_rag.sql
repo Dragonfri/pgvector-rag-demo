@@ -33,7 +33,9 @@ CREATE INDEX IF NOT EXISTS idx_rag_documents_user_uuid_created_at
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_document_id_chunk_index
     ON rag_chunks (document_id, chunk_index);
 
-CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding_cosine
-    ON rag_chunks
-    USING ivfflat (embedding vector_cosine_ops)
-    WITH (lists = 100);
+-- The demo uses exact cosine search while the corpus is small. For a sufficiently
+-- large corpus, tune lists/probes for its size and uncomment this index definition.
+-- CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding_cosine
+--     ON rag_chunks
+--     USING ivfflat (embedding vector_cosine_ops)
+--     WITH (lists = 100);

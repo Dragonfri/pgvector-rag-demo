@@ -31,20 +31,56 @@
 - [ ] **Step 1: Write the failing schema test**
 
 ```python
+import os
 import unittest
 from pathlib import Path
+import uuid
+
+from dotenv import load_dotenv
+from psycopg2 import sql
+
+import db.rag as rag_db
+
+
+load_dotenv()
 
 
 class RagSchemaTests(unittest.TestCase):
+    @unittest.skipUnless(
+        os.getenv("RAG_RUN_SCHEMA_INTEGRATION") == "1",
+        "set RAG_RUN_SCHEMA_INTEGRATION=1 to run schema integration tests",
+    )
     def test_ivfflat_definition_is_preserved_but_disabled(self):
-        sql = Path("docker/postgres/init/001_rag.sql").read_text(encoding="utf-8")
-        active_sql = "\n".join(
-            line for line in sql.splitlines() if not line.lstrip().startswith("--")
+        initialization_sql = Path("docker/postgres/init/001_rag.sql").read_text(
+            encoding="utf-8"
         )
-
-        self.assertNotIn("USING ivfflat", active_sql)
-        self.assertIn("-- CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding_cosine", sql)
-        self.assertIn("--     USING ivfflat (embedding vector_cosine_ops)", sql)
+        schema_name = f"rag_schema_test_{uuid.uuid4().hex}"
+        connection = rag_db.get_rag_db_connection()
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema_name))
+            )
+            cursor.execute(
+                sql.SQL("SET LOCAL search_path TO {}, public").format(
+                    sql.Identifier(schema_name)
+                )
+            )
+            cursor.execute(initialization_sql)
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM pg_indexes
+                WHERE schemaname = %s
+                  AND indexname = 'idx_rag_chunks_embedding_cosine'
+                """,
+                (schema_name,),
+            )
+            self.assertEqual(cursor.fetchone()[0], 0)
+        finally:
+            connection.rollback()
+            cursor.close()
+            connection.close()
 
 
 if __name__ == "__main__":
@@ -53,9 +89,9 @@ if __name__ == "__main__":
 
 - [ ] **Step 2: Run the test and verify RED**
 
-Run: `.\.venv\Scripts\python.exe -m unittest tests.test_rag_schema -v`
+Run: `$env:RAG_RUN_SCHEMA_INTEGRATION='1'; .\.venv\Scripts\python.exe -m unittest tests.test_rag_schema -v`
 
-Expected: FAIL because `USING ivfflat` is still active and the commented template is absent.
+Expected: FAIL because executing the current initialization SQL creates `idx_rag_chunks_embedding_cosine` in the isolated schema.
 
 - [ ] **Step 3: Comment out the IVFFlat DDL with an activation note**
 
@@ -72,7 +108,7 @@ Add a README note explaining that small corpora use exact search and that enabli
 
 - [ ] **Step 4: Run focused tests and verify GREEN**
 
-Run: `.\.venv\Scripts\python.exe -m unittest tests.test_rag_schema tests.test_rag_db -v`
+Run: `$env:RAG_RUN_SCHEMA_INTEGRATION='1'; .\.venv\Scripts\python.exe -m unittest tests.test_rag_schema tests.test_rag_db -v`
 
 Expected: PASS with no test failures.
 
@@ -127,7 +163,7 @@ Expected: `chunks` contains five retrieved chunks instead of an empty array.
 
 - [ ] **Step 5: Run the related test set and inspect the final diff**
 
-Run: `.\.venv\Scripts\python.exe -m unittest tests.test_rag_schema tests.test_rag_db tests.test_rag_router -v`
+Run: `$env:RAG_RUN_SCHEMA_INTEGRATION='1'; .\.venv\Scripts\python.exe -m unittest tests.test_rag_schema tests.test_rag_db tests.test_rag_router -v`
 
 Run: `git diff --check`
 

@@ -37,6 +37,8 @@ PDF는 본문, 표, OCR 결과, 그림을 각각 `chunk_type`이 있는 구조�
 
 저장되는 `content`와 `embedding_text`에서는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL과 `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트, 캡션, OCR/Vision 설명은 유지합니다. 같은 정제는 DB 저장, 검색 API `sources`, LLM 텍스트 문맥 경계에서 반복 적용되므로 이미지 URL이나 접근 토큰이 DB, API 출처, 텍스트 프롬프트에 포함되지 않습니다. `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 허용된 자산 경로를 별도로 구성할 수 있습니다. 구조화 청크, `embedding_text`, CAPTION 연결은 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
 
+현재 데모는 청크 수가 적을 때도 검색 결과를 놓치지 않도록 pgvector 코사인 거리의 정확 검색을 사용합니다. `docker/postgres/init/001_rag.sql`에는 대규모 코퍼스용 IVFFlat 인덱스 정의를 주석으로 보존합니다. 나중에 활성화할 때는 실제 청크 수에 맞게 `lists`와 `probes`를 조정하고, 이미 운영 중인 DB에도 별도로 인덱스를 생성해야 합니다.
+
 검색된 그림을 채팅 모델에 첨부하는 기능은 다음 환경 변수로 제어합니다.
 
 | 변수 | 기본값 | 설명 |
@@ -77,6 +79,12 @@ docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -f /docker-entr
 ```
 
 기본값과 다른 DB 사용자나 이름을 사용하면 명령의 `rag_demo` 값을 `.env`의 `RAG_DB_USER`, `RAG_DB_NAME` 값으로 바꿉니다. 이 migration은 열을 추가하는 DDL이지만, 실행 전 백업과 대상 확인은 운영 절차에 따라 별도로 수행해야 합니다. migration 뒤에도 기존 문서는 다시 업로드해야 `embedding_text`, `chunk_type`, 페이지와 그림 메타데이터가 채워집니다.
+
+기존 DB에 소규모 데이터에 맞지 않는 IVFFlat 인덱스가 이미 생성되어 있다면 다음 명령으로 검색용 보조 인덱스만 한 번 제거합니다. 문서, 청크와 임베딩 행은 삭제되지 않습니다.
+
+```powershell
+docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -c "DROP INDEX IF EXISTS idx_rag_chunks_embedding_cosine;"
+```
 
 ## 전체 Docker 실행
 

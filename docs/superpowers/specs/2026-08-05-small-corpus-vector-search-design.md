@@ -22,8 +22,9 @@ PostgreSQL 플래너가 순차 검색으로 모든 후보 벡터를 비교하도
 
 ## 변경 범위
 
-1. 신규 DB 초기화 SQL에서 `idx_rag_chunks_embedding_cosine` IVFFlat 인덱스를
-   생성하지 않는다.
+1. 신규 DB 초기화 SQL에서 `idx_rag_chunks_embedding_cosine` IVFFlat 인덱스
+   정의를 삭제하지 않고 설명과 함께 주석 처리한다. 데이터가 충분히 커졌을 때
+   주석을 해제해 다시 사용할 수 있게 한다.
 2. 이미 실행 중인 로컬 DB에서는 동일 인덱스만 제거한다. 테이블과 데이터는
    변경하지 않는다.
 3. 검색 쿼리의 코사인 거리 계산, `user_uuid` 필터, `top_k` 동작은 유지한다.
@@ -39,14 +40,17 @@ PostgreSQL 플래너가 순차 검색으로 모든 후보 벡터를 비교하도
 
 ## 마이그레이션과 안전성
 
-기존 DB에는 `DROP INDEX IF EXISTS idx_rag_chunks_embedding_cosine`만 실행한다.
-이는 검색용 보조 인덱스만 제거하며 `rag_documents`, `rag_chunks`, 저장된
-임베딩과 자산에는 영향을 주지 않는다. 실패 시 애플리케이션 코드와 데이터는
-그대로 유지된다.
+SQL 파일의 인덱스 생성문은 주석으로 보존한다. 그러나 이미 생성되어 현재 DB에
+존재하는 인덱스는 SQL 파일을 주석 처리해도 자동으로 사라지지 않으므로,
+`DROP INDEX IF EXISTS idx_rag_chunks_embedding_cosine`을 한 번 실행한다. 이는
+검색용 보조 인덱스만 제거하며 `rag_documents`, `rag_chunks`, 저장된 임베딩과
+자산에는 영향을 주지 않는다. 실패 시 애플리케이션 코드와 데이터는 그대로
+유지된다.
 
 ## 검증
 
-- 초기화 SQL이 IVFFlat 인덱스를 생성하지 않는 회귀 테스트를 먼저 추가한다.
+- 초기화 SQL의 IVFFlat 생성문이 실행되지 않는 주석으로 남아 있는지 확인하는
+  회귀 테스트를 먼저 추가한다.
 - DB 통합 테스트에서 적은 수의 벡터에 대해 요청한 개수만큼 검색되는지 확인한다.
 - 기존 단위 테스트 중 이번 변경과 관련된 DB·라우터 테스트를 실행한다.
 - 현재 `demo-user` 데이터로 `/rags/search`가 빈 배열이 아닌 결과를 반환하는지

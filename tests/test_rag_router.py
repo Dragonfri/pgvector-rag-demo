@@ -272,6 +272,35 @@ class RagRouterTest(unittest.TestCase):
         self.assertEqual(threadpool.await_args.args[0].__name__, "_search")
         self.assertEqual(response, {"chunks": chunks})
 
+    def test_search_sanitizes_legacy_image_destination_before_api_response(self):
+        leaked_chunks = [
+            {
+                "chunk_id": "chunk-1",
+                "content": "![Chart](https://assets.example/chart.png?token=SECRET_TOKEN)",
+                "embedding_text": "![Chart](https://assets.example/chart.png?token=SECRET_TOKEN)",
+                "similarity": 0.91,
+            }
+        ]
+        request = rags.RagSearchRequest(user_uuid="user-1", query="question", top_k=1)
+
+        with (
+            patch(
+                "routers.rags.run_in_threadpool",
+                new_callable=AsyncMock,
+                create=True,
+                side_effect=_run_blocking_call_inline,
+            ),
+            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
+            patch("routers.rags.rag_db.search_chunks", return_value=leaked_chunks),
+        ):
+            response = asyncio.run(rags.search(request))
+
+        source = response["chunks"][0]
+        self.assertEqual(source["content"], "Chart")
+        self.assertEqual(source["embedding_text"], "Chart")
+        self.assertNotIn("assets.example", repr(response))
+        self.assertNotIn("SECRET_TOKEN", repr(response))
+
     def test_search_uses_bounded_candidate_pool_before_deduplicating(self):
         chunks = [
             {

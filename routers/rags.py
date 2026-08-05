@@ -13,7 +13,7 @@ from util.rag_assets import (
     get_document_asset_path,
     save_document_assets,
 )
-from util.rag_chunks import build_chunk_drafts
+from util.rag_chunks import build_chunk_drafts, sanitize_rag_text
 from util.rag_embeddings import create_embedding
 from util.rag_ingestion import extract_and_enrich_document
 from util.rag_llm import _is_openai_base_url, create_chat_completion
@@ -135,7 +135,7 @@ def _create_document(
 def _search(user_uuid: str, query: str, top_k: int) -> list[dict]:
     query_embedding = create_embedding(query)
     candidates = rag_db.search_chunks(user_uuid, query_embedding, _candidate_limit(top_k))
-    return deduplicate_chunks(candidates, top_k)
+    return deduplicate_chunks(_sanitize_retrieved_chunks(candidates), top_k)
 
 
 def _chat(
@@ -149,7 +149,7 @@ def _chat(
 ) -> tuple[str, list[dict]]:
     query_embedding = create_embedding(question)
     candidates = rag_db.search_chunks(user_uuid, query_embedding, _candidate_limit(top_k))
-    chunks = deduplicate_chunks(candidates, top_k)
+    chunks = deduplicate_chunks(_sanitize_retrieved_chunks(candidates), top_k)
     require_retrieved_chunks(chunks)
     images = ()
     if attach_images:
@@ -161,6 +161,18 @@ def _chat(
         images=images,
     )
     return create_chat_completion(messages), chunks
+
+
+def _sanitize_retrieved_chunks(chunks: list[dict]) -> list[dict]:
+    sanitized_chunks: list[dict] = []
+    for chunk in chunks:
+        sanitized = dict(chunk)
+        for field_name in ("content", "embedding_text"):
+            value = sanitized.get(field_name)
+            if isinstance(value, str):
+                sanitized[field_name] = sanitize_rag_text(value)
+        sanitized_chunks.append(sanitized)
+    return sanitized_chunks
 
 
 def _candidate_limit(top_k: int) -> int:

@@ -1,6 +1,6 @@
 import unittest
 
-from util.rag_chunks import build_chunk_drafts
+from util.rag_chunks import build_chunk_drafts, sanitize_rag_text
 from util.rag_ingestion import EnrichedDocument, ProcessingSummary
 from util.rag_pdf import PdfAsset, PdfElement
 
@@ -21,6 +21,7 @@ class RagChunksTest(unittest.TestCase):
         self.assertTrue(drafts[0].content.endswith("."))
         self.assertIn("Second sentence is longer.", drafts[0].content)
         self.assertTrue(drafts[1].content.startswith("Second sentence is longer."))
+        self.assertTrue(all(len(draft.content) <= (2 * 38) + 1 for draft in drafts))
 
     def test_text_chunks_do_not_emit_overlap_without_a_following_sentence(self):
         drafts = build_chunk_drafts(
@@ -47,33 +48,33 @@ class RagChunksTest(unittest.TestCase):
     def test_text_chunks_split_after_closing_quotes(self):
         drafts = build_chunk_drafts(
             EnrichedDocument(
-                text='He said "Done." Next.',
+                text='"Done." Next.',
                 assets=(),
                 processing=ProcessingSummary(),
             ),
-            chunk_size=1,
+            chunk_size=7,
             sentence_overlap=0,
         )
 
         self.assertEqual(
             [draft.content for draft in drafts],
-            ['He said "Done."', "Next."],
+            ['"Done."', "Next."],
         )
 
     def test_text_chunks_split_at_korean_chinese_and_japanese_endings(self):
         drafts = build_chunk_drafts(
             EnrichedDocument(
-                text="한국어 문장입니다. 다음입니다。中文结束！下一句？日本語です。次です！",
+                text="한글。中文！日本。次文！",
                 assets=(),
                 processing=ProcessingSummary(),
             ),
-            chunk_size=1,
+            chunk_size=3,
             sentence_overlap=0,
         )
 
         self.assertEqual(
             [draft.content for draft in drafts],
-            ["한국어 문장입니다.", "다음입니다。", "中文结束！", "下一句？", "日本語です。", "次です！"],
+            ["한글。", "中文！", "日本。", "次文！"],
         )
 
     def test_text_chunks_preserve_nonwhitespace_text_across_line_breaks(self):
@@ -91,6 +92,118 @@ class RagChunksTest(unittest.TestCase):
         self.assertEqual(
             "".join(character for draft in drafts for character in draft.content if not character.isspace()),
             "".join(character for character in text if not character.isspace()),
+        )
+
+    def test_sanitizer_removes_structural_markdown_image_destinations(self):
+        fixtures = (
+            (
+                "balanced parentheses",
+                "Before ![Latency chart](https://assets.example/chart_(final).png?token=SECRET_TOKEN) after.",
+                "Latency chart",
+            ),
+            (
+                "escaped syntax",
+                r"Before \![Escaped \[chart\]](https://assets.example/chart\(final\).png?token=SECRET_TOKEN) after.",
+                "Escaped [chart]",
+            ),
+            (
+                "angle bracket destination",
+                "Before ![Angle chart](<https://assets.example/chart (final).png?token=SECRET_TOKEN>) after.",
+                "Angle chart",
+            ),
+            (
+                "full reference image",
+                "Before ![Reference chart][chart-ref] after.\n\n"
+                "[chart-ref]: https://assets.example/chart.png?token=SECRET_TOKEN",
+                "Reference chart",
+            ),
+            (
+                "collapsed reference image",
+                "Before ![Collapsed chart][] after.\n\n"
+                "[Collapsed chart]: <https://assets.example/chart.png?token=SECRET_TOKEN>",
+                "Collapsed chart",
+            ),
+            (
+                "shortcut reference image",
+                "Before ![Shortcut chart] after.\n\n"
+                "[Shortcut chart]: https://assets.example/chart.png?token=SECRET_TOKEN",
+                "Shortcut chart",
+            ),
+        )
+
+        for name, source, alt_text in fixtures:
+            with self.subTest(name=name):
+                sanitized = sanitize_rag_text(source)
+                self.assertIn(alt_text, sanitized)
+                self.assertNotIn("assets.example", sanitized)
+                self.assertNotIn("SECRET_TOKEN", sanitized)
+                self.assertNotIn("![", sanitized)
+
+    def test_sanitizer_removes_real_html_source_comment_fixture(self):
+        source = (
+            "Caption: latency comparison.\n"
+            "<!-- source_type=vision; page=3; image_index=2; kind=chart -->\n"
+            "OCR: 42 ms"
+        )
+
+        sanitized = sanitize_rag_text(source)
+
+        self.assertEqual(sanitized, "Caption: latency comparison.\n\nOCR: 42 ms")
+        self.assertNotIn("source_type", sanitized)
+
+    def test_chunk_builder_sanitizes_display_and_embedding_text(self):
+        document = EnrichedDocument(
+            text=(
+                "Chart: ![Latency](https://assets.example/chart.png?token=SECRET_TOKEN).\n"
+                "<!-- source_type=figure; page=1; image_index=1 -->"
+            ),
+            assets=(),
+            processing=ProcessingSummary(),
+        )
+
+        draft = build_chunk_drafts(document, chunk_size=200)[0]
+
+        for value in (draft.content, draft.embedding_text):
+            self.assertIn("Latency", value)
+            self.assertNotIn("assets.example", value)
+            self.assertNotIn("SECRET_TOKEN", value)
+            self.assertNotIn("source_type", value)
+
+    def test_long_unpunctuated_text_is_split_at_whitespace_with_bounded_chunks(self):
+        text = " ".join(f"word{index}" for index in range(30))
+
+        drafts = build_chunk_drafts(
+            EnrichedDocument(text=text, assets=(), processing=ProcessingSummary()),
+            chunk_size=32,
+        )
+
+        self.assertGreater(len(drafts), 1)
+        self.assertTrue(all(len(draft.content) <= 32 for draft in drafts))
+        self.assertEqual(" ".join(draft.content for draft in drafts), text)
+
+    def test_single_overlong_token_uses_bounded_fallback(self):
+        text = "x" * 73
+
+        drafts = build_chunk_drafts(
+            EnrichedDocument(text=text, assets=(), processing=ProcessingSummary()),
+            chunk_size=16,
+        )
+
+        self.assertTrue(all(len(draft.content) <= 16 for draft in drafts))
+        self.assertEqual("".join(draft.content for draft in drafts), text)
+
+    def test_overlong_sentence_does_not_emit_an_overlap_only_duplicate(self):
+        text = "First sentence. " + " ".join(f"word{index}" for index in range(20))
+
+        drafts = build_chunk_drafts(
+            EnrichedDocument(text=text, assets=(), processing=ProcessingSummary()),
+            chunk_size=15,
+            sentence_overlap=1,
+        )
+
+        self.assertEqual(
+            sum(draft.content.count("First sentence.") for draft in drafts),
+            1,
         )
 
     def test_figure_without_vision_or_page_text_uses_searchable_fallback(self):
@@ -126,7 +239,10 @@ class RagChunksTest(unittest.TestCase):
 
         figure = build_chunk_drafts(document, chunk_size=80)[0]
 
-        self.assertEqual(figure.content, "![Figure 1 on page 4](/rags/documents/page-0004-image-001.png)\n\nFigure asset on page 4, image 1.")
+        self.assertEqual(
+            figure.content,
+            "Figure 1 on page 4\n\nFigure asset on page 4, image 1.",
+        )
         self.assertEqual(figure.embedding_text, "Figure asset on page 4, image 1.")
         self.assertEqual(figure.asset_filename, asset.filename)
 
@@ -200,6 +316,22 @@ class RagChunksTest(unittest.TestCase):
             [line for draft in table_drafts for line in draft.content.splitlines()[2:]],
             list(table_rows),
         )
+        embedding_rows = [
+            line
+            for draft in table_drafts
+            for line in draft.embedding_text.splitlines()
+        ]
+        self.assertEqual(
+            embedding_rows,
+            [
+                "System: System A; Result: Reliable result",
+                "System: System B; Result: Repeatable result",
+                "System: System C; Result: Detailed result",
+                "System: System D; Result: Comparable result",
+            ],
+        )
+        self.assertTrue(all("|" not in draft.embedding_text for draft in table_drafts))
+        self.assertTrue(all("---" not in draft.embedding_text for draft in table_drafts))
 
 
 if __name__ == "__main__":

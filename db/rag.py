@@ -2,6 +2,8 @@ import os
 import uuid
 from typing import Any
 
+from util.rag_chunks import sanitize_rag_text
+
 
 EMBEDDING_DIMENSION = 1536
 
@@ -48,6 +50,15 @@ def _rows_to_dicts(cursor, rows) -> list[dict[str, Any]]:
     return [dict(zip(columns, row)) for row in rows]
 
 
+def _sanitize_chunk_text_fields(chunk: dict[str, Any]) -> dict[str, Any]:
+    sanitized = dict(chunk)
+    for field_name in ("content", "embedding_text"):
+        value = sanitized.get(field_name)
+        if isinstance(value, str):
+            sanitized[field_name] = sanitize_rag_text(value)
+    return sanitized
+
+
 def insert_document(
     user_uuid: str,
     title: str,
@@ -73,6 +84,10 @@ def insert_document(
             (document_id, user_uuid, title, filename, content_type, converted_markdown),
         )
         for index, chunk in enumerate(chunks):
+            content = sanitize_rag_text(str(chunk["content"]))
+            embedding_text = chunk.get("embedding_text", content)
+            if isinstance(embedding_text, str):
+                embedding_text = sanitize_rag_text(embedding_text)
             cursor.execute(
                 """
                 INSERT INTO rag_chunks (
@@ -85,8 +100,8 @@ def insert_document(
                     str(uuid.uuid4()),
                     document_id,
                     index,
-                    chunk["content"],
-                    chunk.get("embedding_text", chunk["content"]),
+                    content,
+                    embedding_text,
                     chunk.get("chunk_type", "text"),
                     chunk.get("page"),
                     chunk.get("image_index"),
@@ -228,7 +243,10 @@ def search_chunks(user_uuid: str, query_embedding: list[float], top_k: int) -> l
         conn = get_rag_db_connection()
         cursor = conn.cursor()
         cursor.execute(build_search_chunks_query(), (query_vector, user_uuid, query_vector, top_k))
-        return _rows_to_dicts(cursor, cursor.fetchall())
+        return [
+            _sanitize_chunk_text_fields(chunk)
+            for chunk in _rows_to_dicts(cursor, cursor.fetchall())
+        ]
     finally:
         if cursor is not None:
             cursor.close()

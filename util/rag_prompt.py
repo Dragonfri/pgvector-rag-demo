@@ -1,11 +1,13 @@
 import base64
 
+from util.rag_chunks import sanitize_rag_text
 from util.rag_retrieval import RagImageInput
 
 
 DEFAULT_RAG_SYSTEM_PROMPT = (
     "너는 검색된 참고 문맥을 우선 사용해 답하는 RAG assistant다. "
     "참고 문맥에 없는 내용은 추측하지 말고, 문맥에서 확인할 수 없다고 말한다. "
+    "읽을 수 없는 차트의 축, 레이블, 값은 추측하지 말고 확인할 수 없다고 말한다. "
     "답변은 한국어로 간결하게 작성한다."
 )
 DEFAULT_RAG_CONTEXT_MAX_CHARS = 3000
@@ -38,10 +40,10 @@ def build_rag_messages(
 
     context_blocks: list[str] = []
     for index, chunk in enumerate(chunks, start=1):
-        title = str(chunk.get("document_title") or "제목 없음")
+        title = sanitize_rag_text(str(chunk.get("document_title") or "제목 없음"))
         chunk_index = chunk.get("chunk_index")
         similarity = chunk.get("similarity")
-        content = str(chunk.get("content") or "").strip()
+        content = sanitize_rag_text(str(chunk.get("content") or ""))
         chunk_type = str(chunk.get("chunk_type") or "text")
         page = chunk.get("page")
         image_index = chunk.get("image_index")

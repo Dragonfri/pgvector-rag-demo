@@ -50,9 +50,19 @@ class DeploymentConfigTest(unittest.TestCase):
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         spec = (PROJECT_ROOT / "docs" / "rag-demo-spec.md").read_text(encoding="utf-8")
 
-        command = "RAG_RUN_INTEGRATION=1"
-        self.assertIn(command, readme)
-        self.assertIn(command, spec)
+        for document in (readme, spec):
+            for required_setting in (
+                '$env:COMPOSE_DISABLE_ENV_FILE = "true"',
+                '$env:RAG_INTEGRATION_PROJECT = "rag-structured-integration"',
+                '$env:RAG_DB_HOST = "127.0.0.1"',
+                '$env:RAG_DB_PORT = "26432"',
+                '$env:RAG_DB_USER = "rag_structured_integration"',
+                '$env:RAG_DB_NAME = "rag_structured_integration"',
+                '$env:RAG_RUN_INTEGRATION = "1"',
+            ):
+                self.assertIn(required_setting, document)
+            self.assertIn("15432", document)
+            self.assertIn("실패", document)
 
     def test_docs_describe_structured_multimodal_retrieval_and_existing_db_migration(self):
         readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
@@ -86,7 +96,7 @@ class DeploymentConfigTest(unittest.TestCase):
         self.assertIn("RAG_CHUNK_OVERLAP_SENTENCES", readme)
         self.assertIn("RAG_CHUNK_OVERLAP_SENTENCES", spec)
         self.assertNotIn("| `RAG_CHUNK_OVERLAP` |", spec)
-        self.assertIn("URL, HTML 메타데이터", readme)
+        self.assertIn("이미지 URL이나 접근 토큰", readme)
         self.assertIn("sources", spec)
         self.assertIn("페이지와 이미지 메타데이터", spec)
 

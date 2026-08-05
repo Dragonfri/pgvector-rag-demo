@@ -11,8 +11,6 @@ _SENTENCE_PATTERN = re.compile(
     r".+?(?:[.!?][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*(?=\s|$)|[\u3002\uFF01\uFF1F][\"'\u201d\u2019)\]\uFF09\uFF3D\u300D\u300F\u3011]*|$)",
     re.DOTALL,
 )
-_SOURCE_METADATA = re.compile(r"<!--.*?-->", re.DOTALL)
-_MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]+\)")
 _GENERIC_FIGURE_CAPTION = re.compile(r"^Figure \d+ on page \d+$")
 
 
@@ -24,6 +22,164 @@ class RagChunkDraft:
     page: int | None = None
     image_index: int | None = None
     asset_filename: str | None = None
+
+
+def sanitize_rag_text(text: str) -> str:
+    if not text:
+        return ""
+    sanitized = _remove_html_comments(str(text))
+    sanitized = _remove_reference_definitions(sanitized)
+    sanitized = _replace_markdown_images(sanitized)
+    return sanitized.strip()
+
+
+def _remove_html_comments(text: str) -> str:
+    parts: list[str] = []
+    position = 0
+    while position < len(text):
+        start = text.find("<!--", position)
+        if start < 0:
+            parts.append(text[position:])
+            break
+        parts.append(text[position:start])
+        end = text.find("-->", start + 4)
+        if end < 0:
+            break
+        position = end + 3
+    return "".join(parts)
+
+
+def _remove_reference_definitions(text: str) -> str:
+    return "".join(
+        line
+        for line in text.splitlines(keepends=True)
+        if not _is_reference_definition(line)
+    )
+
+
+def _is_reference_definition(line: str) -> bool:
+    position = 0
+    while position < len(line) and line[position] == " " and position < 4:
+        position += 1
+    if position > 3 or position >= len(line) or line[position] != "[":
+        return False
+    closing = _find_closing_delimiter(line, position, "[", "]")
+    return closing >= 0 and closing + 1 < len(line) and line[closing + 1] == ":"
+
+
+def _replace_markdown_images(text: str) -> str:
+    parts: list[str] = []
+    position = 0
+    while position < len(text):
+        if text[position] != "!" or position + 1 >= len(text) or text[position + 1] != "[":
+            parts.append(text[position])
+            position += 1
+            continue
+
+        alt_end = _find_closing_delimiter(text, position + 1, "[", "]")
+        if alt_end < 0:
+            parts.append(text[position])
+            position += 1
+            continue
+
+        alt_text = _unescape_markdown(text[position + 2 : alt_end]).strip()
+        suffix_start = alt_end + 1
+        while suffix_start < len(text) and text[suffix_start] in " \t":
+            suffix_start += 1
+
+        image_end = alt_end + 1
+        if suffix_start < len(text) and text[suffix_start] == "(":
+            destination_end = _find_parenthesized_destination(text, suffix_start)
+            image_end = destination_end + 1 if destination_end >= 0 else _line_end(text, suffix_start)
+        elif suffix_start < len(text) and text[suffix_start] == "[":
+            reference_end = _find_closing_delimiter(text, suffix_start, "[", "]")
+            image_end = reference_end + 1 if reference_end >= 0 else _line_end(text, suffix_start)
+
+        if _has_odd_escape_before(text, position) and parts and parts[-1] == "\\":
+            parts.pop()
+        parts.append(alt_text)
+        position = image_end
+    return "".join(parts)
+
+
+def _find_closing_delimiter(
+    text: str,
+    start: int,
+    opening: str,
+    closing: str,
+) -> int:
+    if start >= len(text) or text[start] != opening:
+        return -1
+    depth = 1
+    position = start + 1
+    while position < len(text):
+        character = text[position]
+        if character == "\\":
+            position += 2
+            continue
+        if character == opening:
+            depth += 1
+        elif character == closing:
+            depth -= 1
+            if depth == 0:
+                return position
+        position += 1
+    return -1
+
+
+def _find_parenthesized_destination(text: str, start: int) -> int:
+    depth = 1
+    quote: str | None = None
+    in_angle_destination = False
+    position = start + 1
+    while position < len(text):
+        character = text[position]
+        if character == "\\":
+            position += 2
+            continue
+        if quote:
+            if character == quote:
+                quote = None
+        elif in_angle_destination:
+            if character == ">":
+                in_angle_destination = False
+        elif character == "<" and depth == 1:
+            in_angle_destination = True
+        elif character in {'"', "'"}:
+            quote = character
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return position
+        position += 1
+    return -1
+
+
+def _line_end(text: str, start: int) -> int:
+    newline = text.find("\n", start)
+    return len(text) if newline < 0 else newline
+
+
+def _has_odd_escape_before(text: str, position: int) -> bool:
+    count = 0
+    position -= 1
+    while position >= 0 and text[position] == "\\":
+        count += 1
+        position -= 1
+    return count % 2 == 1
+
+
+def _unescape_markdown(text: str) -> str:
+    parts: list[str] = []
+    position = 0
+    while position < len(text):
+        if text[position] == "\\" and position + 1 < len(text):
+            position += 1
+        parts.append(text[position])
+        position += 1
+    return "".join(parts)
 
 
 def build_chunk_drafts(
@@ -48,16 +204,49 @@ def _build_text_drafts(
     chunk_type: str = "text",
     page: int | None = None,
 ) -> list[RagChunkDraft]:
-    sentences = [sentence.strip() for sentence in _SENTENCE_PATTERN.findall(text.strip()) if sentence.strip()]
+    text = sanitize_rag_text(text)
+    sentences = [sentence.strip() for sentence in _SENTENCE_PATTERN.findall(text) if sentence.strip()]
     if not sentences:
         return []
 
+    units: list[tuple[str, bool]] = []
+    for sentence in sentences:
+        if len(sentence) <= chunk_size:
+            units.append((sentence, True))
+        else:
+            units.extend((fragment, False) for fragment in _split_overlong_text(sentence, chunk_size))
+
     drafts: list[RagChunkDraft] = []
-    current: list[str] = []
-    for index, sentence in enumerate(sentences):
-        current.append(sentence)
-        if len(" ".join(current)) >= chunk_size and index < len(sentences) - 1:
-            content = " ".join(current)
+    current: list[tuple[str, bool]] = []
+    current_is_overlap_only = False
+    for index, unit in enumerate(units):
+        if not unit[1]:
+            if current and not current_is_overlap_only:
+                content = " ".join(value for value, _ in current)
+                drafts.append(
+                    RagChunkDraft(
+                        content=content,
+                        embedding_text=_embedding_text(content),
+                        chunk_type=chunk_type,
+                        page=page,
+                    )
+                )
+                current = []
+            current = []
+            current_is_overlap_only = False
+            drafts.append(
+                RagChunkDraft(
+                    content=unit[0],
+                    embedding_text=_embedding_text(unit[0]),
+                    chunk_type=chunk_type,
+                    page=page,
+                )
+            )
+            continue
+        current.append(unit)
+        current_is_overlap_only = False
+        if len(" ".join(value for value, _ in current)) >= chunk_size and index < len(units) - 1:
+            content = " ".join(value for value, _ in current)
             drafts.append(
                 RagChunkDraft(
                     content=content,
@@ -66,10 +255,11 @@ def _build_text_drafts(
                     page=page,
                 )
             )
-            current = current[-sentence_overlap:] if sentence_overlap else []
+            current = [current[-1]] if sentence_overlap and current[-1][1] else []
+            current_is_overlap_only = bool(current)
 
-    if current:
-        content = " ".join(current)
+    if current and not current_is_overlap_only:
+        content = " ".join(value for value, _ in current)
         drafts.append(
             RagChunkDraft(
                 content=content,
@@ -79,6 +269,26 @@ def _build_text_drafts(
             )
         )
     return drafts
+
+
+def _split_overlong_text(text: str, chunk_size: int) -> list[str]:
+    fragments: list[str] = []
+    remaining = text.strip()
+    while len(remaining) > chunk_size:
+        whitespace_positions = [
+            match.start()
+            for match in re.finditer(r"\s+", remaining[: chunk_size + 1])
+        ]
+        boundary = whitespace_positions[-1] if whitespace_positions else chunk_size
+        if boundary <= 0:
+            boundary = chunk_size
+        fragment = remaining[:boundary].strip()
+        if fragment:
+            fragments.append(fragment)
+        remaining = remaining[boundary:].strip()
+    if remaining:
+        fragments.append(remaining)
+    return fragments
 
 
 def _build_pdf_drafts(
@@ -115,13 +325,19 @@ def _build_pdf_drafts(
         figure = figures.get(key)
         vision = visions.get(key)
         page, image_index = key
-        content_parts = [element.content.strip() for element in (figure, vision) if element and element.content.strip()]
+        content_parts: list[str] = []
+        for element in (figure, vision):
+            if element:
+                sanitized_content = sanitize_rag_text(element.content)
+                if sanitized_content:
+                    content_parts.append(sanitized_content)
         content = "\n\n".join(content_parts)
         if not content:
             continue
         embedding_parts = [text_context.get(page, "")]
-        if figure and figure.caption and not _GENERIC_FIGURE_CAPTION.fullmatch(figure.caption.strip()):
-            embedding_parts.append(figure.caption)
+        caption = sanitize_rag_text(figure.caption) if figure and figure.caption else ""
+        if caption and not _GENERIC_FIGURE_CAPTION.fullmatch(caption):
+            embedding_parts.append(caption)
         embedding_parts.extend(content_parts)
         embedding_text = _embedding_text("\n\n".join(embedding_parts))
         if not embedding_text:
@@ -142,16 +358,22 @@ def _build_pdf_drafts(
 
 
 def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDraft]:
-    lines = [line for line in element.content.splitlines() if line.strip()]
+    sanitized_content = sanitize_rag_text(element.content)
+    lines = [line for line in sanitized_content.splitlines() if line.strip()]
     if len(lines) < 2:
-        return _build_text_drafts(element.content, chunk_size, 0, chunk_type="table", page=element.page)
+        return _build_text_drafts(sanitized_content, chunk_size, 0, chunk_type="table", page=element.page)
 
     header = lines[:2]
     rows = lines[2:]
     if not rows:
         content = "\n".join(header)
         return [
-            RagChunkDraft(content, _embedding_text(content), "table", page=element.page)
+            RagChunkDraft(
+                content,
+                _table_embedding_text(header[0], ()),
+                "table",
+                page=element.page,
+            )
         ]
 
     drafts: list[RagChunkDraft] = []
@@ -160,27 +382,85 @@ def _build_table_drafts(element: PdfElement, chunk_size: int) -> list[RagChunkDr
         candidate = "\n".join((*header, *current_rows, row))
         if current_rows and len(candidate) > chunk_size:
             content = "\n".join((*header, *current_rows))
-            drafts.append(RagChunkDraft(content, _embedding_text(content), "table", page=element.page))
+            drafts.append(
+                RagChunkDraft(
+                    content,
+                    _table_embedding_text(header[0], current_rows),
+                    "table",
+                    page=element.page,
+                )
+            )
             current_rows = [row]
         else:
             current_rows.append(row)
 
     content = "\n".join((*header, *current_rows))
-    drafts.append(RagChunkDraft(content, _embedding_text(content), "table", page=element.page))
+    drafts.append(
+        RagChunkDraft(
+            content,
+            _table_embedding_text(header[0], current_rows),
+            "table",
+            page=element.page,
+        )
+    )
     return drafts
+
+
+def _table_embedding_text(header_row: str, rows: tuple[str, ...] | list[str]) -> str:
+    headers = _markdown_table_cells(header_row)
+    if not rows:
+        return "; ".join(headers)
+
+    embedding_rows: list[str] = []
+    for row in rows:
+        cells = _markdown_table_cells(row)
+        values: list[str] = []
+        for index, cell in enumerate(cells):
+            if not cell:
+                continue
+            label = headers[index] if index < len(headers) and headers[index] else f"Column {index + 1}"
+            values.append(f"{label}: {cell}")
+        if values:
+            embedding_rows.append("; ".join(values))
+    return "\n".join(embedding_rows)
+
+
+def _markdown_table_cells(row: str) -> list[str]:
+    stripped = row.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith("\\|"):
+        stripped = stripped[:-1]
+
+    cells: list[str] = []
+    current: list[str] = []
+    position = 0
+    while position < len(stripped):
+        character = stripped[position]
+        if character == "\\" and position + 1 < len(stripped):
+            position += 1
+            current.append(stripped[position])
+        elif character == "|":
+            cells.append("".join(current).strip().replace("|", "/"))
+            current = []
+        else:
+            current.append(character)
+        position += 1
+    cells.append("".join(current).strip().replace("|", "/"))
+    return cells
 
 
 def _text_context_by_page(elements: list[PdfElement]) -> dict[int, str]:
     contexts: dict[int, str] = {}
     for element in elements:
-        if element.source_type == "text" and element.content.strip():
-            contexts[element.page] = (contexts.get(element.page, "") + "\n" + element.content.strip())[-600:]
+        content = sanitize_rag_text(element.content)
+        if element.source_type == "text" and content:
+            contexts[element.page] = (contexts.get(element.page, "") + "\n" + content)[-600:]
     return contexts
 
 
 def _embedding_text(content: str) -> str:
-    text = _SOURCE_METADATA.sub("", content)
-    text = _MARKDOWN_IMAGE.sub(r"\1", text)
+    text = sanitize_rag_text(content)
     lines = [line.strip() for line in text.splitlines()]
     return "\n".join(line for line in lines if line and not _GENERIC_FIGURE_CAPTION.fullmatch(line))
 

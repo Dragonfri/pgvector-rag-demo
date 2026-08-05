@@ -1,6 +1,10 @@
 import unittest
 
-from util.rag_prompt import build_rag_messages, require_retrieved_chunks
+from util.rag_prompt import (
+    DEFAULT_RAG_SYSTEM_PROMPT,
+    build_rag_messages,
+    require_retrieved_chunks,
+)
 from util.rag_retrieval import RagImageInput
 
 
@@ -26,6 +30,39 @@ class RagPromptTest(unittest.TestCase):
         self.assertIn("검색된 참고 문맥", messages[1]["content"])
         self.assertIn("서비스 점검 시간", messages[1]["content"])
         self.assertIn("점검 시간이 언제야?", messages[1]["content"])
+
+    def test_default_system_prompt_forbids_guessing_unreadable_chart_details(self):
+        self.assertIn("읽을 수 없는 차트의 축", DEFAULT_RAG_SYSTEM_PROMPT)
+        self.assertIn("레이블", DEFAULT_RAG_SYSTEM_PROMPT)
+        self.assertIn("값", DEFAULT_RAG_SYSTEM_PROMPT)
+        self.assertIn("추측하지", DEFAULT_RAG_SYSTEM_PROMPT)
+
+    def test_build_rag_messages_sanitizes_legacy_image_metadata_at_request_boundary(self):
+        chunks = [
+            {
+                "document_title": "Legacy report",
+                "chunk_type": "figure",
+                "page": 2,
+                "image_index": 1,
+                "content": (
+                    "![Latency chart]"
+                    "(https://assets.example/chart_(final).png?token=SECRET_TOKEN)\n"
+                    "<!-- source_type=vision; page=2; image_index=1; kind=chart -->\n"
+                    "Caption: measured latency."
+                ),
+                "similarity": 0.92,
+            }
+        ]
+
+        messages = build_rag_messages("What does it show?", chunks)
+
+        request_text = messages[1]["content"]
+        self.assertIsInstance(request_text, str)
+        self.assertIn("Latency chart", request_text)
+        self.assertIn("Caption: measured latency.", request_text)
+        self.assertNotIn("assets.example", request_text)
+        self.assertNotIn("SECRET_TOKEN", request_text)
+        self.assertNotIn("source_type", request_text)
 
     def test_build_rag_messages_limits_context_length(self):
         chunks = [

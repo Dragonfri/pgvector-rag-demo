@@ -1,6 +1,6 @@
 import unittest
 import os
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from db.rag import (
     build_document_preview_query,
@@ -153,6 +153,96 @@ class RagDbTest(unittest.TestCase):
             ("chunk", "description of image", "image", 3, 2),
         )
         self.assertEqual(chunk_insert_params[8], "figure-2.png")
+
+    def test_insert_document_sanitizes_chunk_text_before_persistence(self):
+        class FakeCursor:
+            def __init__(self):
+                self.calls = []
+
+            def execute(self, query, params):
+                self.calls.append((query, params))
+
+            def close(self):
+                pass
+
+        class FakeConnection:
+            def __init__(self):
+                self.cursor_instance = FakeCursor()
+
+            def cursor(self):
+                return self.cursor_instance
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+            def close(self):
+                pass
+
+        leaked = "![Chart](https://assets.example/chart.png?token=SECRET_TOKEN)"
+        connection = FakeConnection()
+        with patch("db.rag.get_rag_db_connection", return_value=connection):
+            insert_document(
+                user_uuid="user-1",
+                title="Test",
+                filename=None,
+                content_type=None,
+                converted_markdown="preview may retain source conversion output",
+                chunks=[
+                    {
+                        "content": leaked,
+                        "embedding_text": leaked,
+                        "embedding": [0.0] * 1536,
+                    }
+                ],
+            )
+
+        _, chunk_insert_params = connection.cursor_instance.calls[1]
+        self.assertEqual(chunk_insert_params[3], "Chart")
+        self.assertEqual(chunk_insert_params[4], "Chart")
+        self.assertNotIn("SECRET_TOKEN", repr(chunk_insert_params))
+
+    def test_search_chunks_sanitizes_legacy_stored_text(self):
+        columns = (
+            "chunk_id",
+            "document_id",
+            "document_title",
+            "chunk_index",
+            "content",
+            "embedding_text",
+            "chunk_type",
+            "page",
+            "image_index",
+            "asset_filename",
+            "similarity",
+        )
+        row = (
+            "chunk-1",
+            "document-1",
+            "Legacy",
+            0,
+            "![Chart](https://assets.example/chart.png?token=SECRET_TOKEN)",
+            "![Chart](https://assets.example/chart.png?token=SECRET_TOKEN)",
+            "figure",
+            2,
+            1,
+            "figure.png",
+            0.91,
+        )
+        cursor = MagicMock()
+        cursor.description = [(column,) for column in columns]
+        cursor.fetchall.return_value = [row]
+        connection = MagicMock()
+        connection.cursor.return_value = cursor
+
+        with patch("db.rag.get_rag_db_connection", return_value=connection):
+            result = search_chunks("user-1", [0.0] * 1536, 1)
+
+        self.assertEqual(result[0]["content"], "Chart")
+        self.assertEqual(result[0]["embedding_text"], "Chart")
+        self.assertNotIn("SECRET_TOKEN", repr(result))
 
     def test_insert_document_uses_legacy_defaults_for_missing_structured_chunk_fields(self):
         class FakeCursor:

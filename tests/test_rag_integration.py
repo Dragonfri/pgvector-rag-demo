@@ -7,11 +7,47 @@ from tempfile import TemporaryDirectory
 import unittest
 import uuid
 from unittest.mock import MagicMock, call, patch
+import warnings
 
 import db.rag as rag_db
 from server import app
+from starlette.exceptions import StarletteDeprecationWarning
 from util.rag_assets import delete_document_assets
 from util.rag_vision import VisionResult
+
+
+def _integration_db_environment(environ: dict[str, str]) -> dict[str, str]:
+    expected_values = {
+        "COMPOSE_DISABLE_ENV_FILE": "true",
+        "RAG_RUN_INTEGRATION": "1",
+        "RAG_INTEGRATION_PROJECT": "rag-structured-integration",
+        "RAG_DB_HOST": "127.0.0.1",
+        "RAG_DB_PORT": "26432",
+        "RAG_DB_USER": "rag_structured_integration",
+        "RAG_DB_NAME": "rag_structured_integration",
+    }
+    required_names = (*expected_values, "RAG_DB_PASSWORD")
+    for name in required_names:
+        value = environ.get(name)
+        if value is None or not value.strip():
+            raise RuntimeError(f"{name} must be set explicitly for integration tests.")
+
+    if environ["RAG_DB_PORT"] == "15432":
+        raise RuntimeError("RAG_DB_PORT=15432 is reserved for the user database.")
+    for name, expected in expected_values.items():
+        if environ[name] != expected:
+            raise RuntimeError(f"{name} must be {expected!r} for integration tests.")
+
+    return {
+        name: environ[name]
+        for name in (
+            "RAG_DB_HOST",
+            "RAG_DB_PORT",
+            "RAG_DB_USER",
+            "RAG_DB_NAME",
+            "RAG_DB_PASSWORD",
+        )
+    }
 
 
 def _integration_embedding(_: str) -> list[float]:
@@ -139,11 +175,21 @@ class _FakeVisionAnalyzer:
 class _FakeChatCompletion:
     def __init__(self):
         self.image_payloads: list[bytes] = []
+        self.text_payloads: list[str] = []
 
     def create(self, messages: list[dict[str, object]]) -> str:
         content = messages[1]["content"]
         if not isinstance(content, list):
             raise AssertionError("Retrieved figure input must use multimodal message content.")
+
+        text_parts = [part for part in content if part.get("type") == "text"]
+        if len(text_parts) != 1 or not isinstance(text_parts[0].get("text"), str):
+            raise AssertionError("Retrieved context must use one text payload.")
+        text_payload = text_parts[0]["text"]
+        self.text_payloads.append(text_payload)
+        for forbidden in ("/rags/documents/", "SECRET_TOKEN", "<!--", "source_type="):
+            if forbidden in text_payload:
+                raise AssertionError(f"Retrieved text leaked image metadata: {forbidden}")
 
         image_parts = [part for part in content if part.get("type") == "image_url"]
         if len(image_parts) != 1:
@@ -157,6 +203,72 @@ class _FakeChatCompletion:
             raise AssertionError("Retrieved figure must be encoded as an image data URL.")
         self.image_payloads.append(base64.b64decode(data_url.split(",", 1)[1]))
         return "controlled integration answer"
+
+
+class RagIntegrationConfigurationTest(unittest.TestCase):
+    def _valid_environment(self) -> dict[str, str]:
+        return {
+            "COMPOSE_DISABLE_ENV_FILE": "true",
+            "RAG_RUN_INTEGRATION": "1",
+            "RAG_INTEGRATION_PROJECT": "rag-structured-integration",
+            "RAG_DB_HOST": "127.0.0.1",
+            "RAG_DB_PORT": "26432",
+            "RAG_DB_USER": "rag_structured_integration",
+            "RAG_DB_NAME": "rag_structured_integration",
+            "RAG_DB_PASSWORD": "dedicated-test-password",
+        }
+
+    def test_integration_configuration_rejects_default_user_port(self):
+        environ = self._valid_environment()
+        environ["RAG_DB_PORT"] = "15432"
+
+        with self.assertRaisesRegex(RuntimeError, "15432"):
+            _integration_db_environment(environ)
+
+    def test_integration_configuration_requires_dedicated_project_and_database_identity(self):
+        for name, value in (
+            ("RAG_INTEGRATION_PROJECT", "another-project"),
+            ("RAG_DB_NAME", "rag_demo"),
+            ("RAG_DB_USER", "rag_demo"),
+        ):
+            with self.subTest(name=name):
+                environ = self._valid_environment()
+                environ[name] = value
+                with self.assertRaisesRegex(RuntimeError, name):
+                    _integration_db_environment(environ)
+
+    def test_integration_configuration_requires_every_explicit_connection_setting(self):
+        for name in (
+            "COMPOSE_DISABLE_ENV_FILE",
+            "RAG_INTEGRATION_PROJECT",
+            "RAG_DB_HOST",
+            "RAG_DB_PORT",
+            "RAG_DB_USER",
+            "RAG_DB_NAME",
+            "RAG_DB_PASSWORD",
+        ):
+            with self.subTest(name=name):
+                environ = self._valid_environment()
+                del environ[name]
+                with self.assertRaisesRegex(RuntimeError, name):
+                    _integration_db_environment(environ)
+
+    def test_integration_configuration_maps_only_validated_database_values(self):
+        environ = self._valid_environment()
+
+        self.assertEqual(
+            _integration_db_environment(environ),
+            {
+                name: environ[name]
+                for name in (
+                    "RAG_DB_HOST",
+                    "RAG_DB_PORT",
+                    "RAG_DB_USER",
+                    "RAG_DB_NAME",
+                    "RAG_DB_PASSWORD",
+                )
+            },
+        )
 
 
 class RagIntegrationCleanupTest(unittest.TestCase):
@@ -245,11 +357,109 @@ class RagIntegrationCleanupTest(unittest.TestCase):
 
 @unittest.skipUnless(
     os.getenv("RAG_RUN_INTEGRATION") == "1",
-    "set RAG_RUN_INTEGRATION=1 to run PostgreSQL integration tests",
+    "set explicit dedicated integration DB settings",
 )
 class RagPostgresqlIntegrationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._database_environment = _integration_db_environment(dict(os.environ))
+        cls._database_patch = patch.dict(
+            os.environ,
+            cls._database_environment,
+            clear=False,
+        )
+        cls._database_patch.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._database_patch.stop()
+
+    def test_legacy_row_survives_idempotent_migration_and_remains_searchable(self):
+        user_uuid = f"legacy-integration-{uuid.uuid4()}"
+        document_id = str(uuid.uuid4())
+        chunk_id = str(uuid.uuid4())
+        migration_sql = (
+            Path(__file__).resolve().parents[1]
+            / "docker"
+            / "postgres"
+            / "init"
+            / "002_structured_chunks.sql"
+        ).read_text(encoding="utf-8")
+        connection = rag_db.get_rag_db_connection()
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                """
+                ALTER TABLE rag_chunks
+                    DROP COLUMN IF EXISTS embedding_text,
+                    DROP COLUMN IF EXISTS chunk_type,
+                    DROP COLUMN IF EXISTS page,
+                    DROP COLUMN IF EXISTS image_index,
+                    DROP COLUMN IF EXISTS asset_filename
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO rag_documents (id, user_uuid, title, converted_markdown)
+                VALUES (%s::uuid, %s, %s, %s)
+                """,
+                (
+                    document_id,
+                    user_uuid,
+                    "Legacy integration document",
+                    "Legacy searchable evidence.",
+                ),
+            )
+            cursor.execute(
+                """
+                INSERT INTO rag_chunks (id, document_id, chunk_index, content, embedding)
+                VALUES (%s::uuid, %s::uuid, 0, %s, %s::vector)
+                """,
+                (
+                    chunk_id,
+                    document_id,
+                    "Legacy searchable evidence.",
+                    rag_db.vector_to_pgvector_literal(_integration_embedding("legacy")),
+                ),
+            )
+            connection.commit()
+
+            cursor.execute(migration_sql)
+            cursor.execute(migration_sql)
+            connection.commit()
+            cursor.execute(
+                """
+                SELECT content, embedding_text, chunk_type, page, image_index, asset_filename
+                FROM rag_chunks
+                WHERE id = %s::uuid
+                """,
+                (chunk_id,),
+            )
+            self.assertEqual(
+                cursor.fetchone(),
+                ("Legacy searchable evidence.", None, "text", None, None, None),
+            )
+        finally:
+            cursor.close()
+            connection.close()
+
+        try:
+            results = rag_db.search_chunks(
+                user_uuid,
+                _integration_embedding("legacy"),
+                5,
+            )
+            self.assertEqual([result["chunk_id"] for result in results], [chunk_id])
+            self.assertEqual(results[0]["content"], "Legacy searchable evidence.")
+            self.assertIsNone(results[0]["embedding_text"])
+            self.assertEqual(results[0]["chunk_type"], "text")
+        finally:
+            _cleanup_test_user_documents(user_uuid, Path("unused-legacy-assets"))
+
     def test_upload_search_preview_and_chat_keep_structured_figure_metadata_and_attach_it(self):
-        from starlette.testclient import TestClient
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", StarletteDeprecationWarning)
+            from starlette.testclient import TestClient
 
         user_uuid = f"integration-{uuid.uuid4()}"
         title = "Integration PDF"
@@ -339,13 +549,16 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                                 self.assertIsNotNone(figure_source["page"])
                                 self.assertIsNotNone(figure_source["image_index"])
                                 self.assertIsNotNone(figure_source["asset_filename"])
+                                self.assertNotIn("/rags/documents/", figure_source["content"])
+                                self.assertNotIn("<!--", figure_source["content"])
+                                self.assertNotIn("![", figure_source["content"])
 
                         connection = rag_db.get_rag_db_connection()
                         cursor = connection.cursor()
                         try:
                             cursor.execute(
                                 """
-                                SELECT chunk_type, asset_filename, embedding_text, page, image_index
+                                SELECT chunk_type, asset_filename, content, embedding_text, page, image_index
                                 FROM rag_chunks
                                 WHERE document_id = %s::uuid
                                   AND chunk_type = 'figure'
@@ -359,13 +572,22 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
 
                         self.assertEqual(len(figure_rows), 2)
                         asset_filenames = set()
-                        for chunk_type, asset_filename, embedding_text, page, image_index in figure_rows:
+                        for (
+                            chunk_type,
+                            asset_filename,
+                            content,
+                            embedding_text,
+                            page,
+                            image_index,
+                        ) in figure_rows:
                             with self.subTest(asset_filename=asset_filename):
                                 self.assertEqual(chunk_type, "figure")
                                 self.assertIsNotNone(asset_filename)
                                 self.assertIn("Controlled visual evidence", embedding_text)
-                                self.assertNotIn("<!--", embedding_text)
-                                self.assertNotIn("![", embedding_text)
+                                for value in (content, embedding_text):
+                                    self.assertNotIn("/rags/documents/", value)
+                                    self.assertNotIn("<!--", value)
+                                    self.assertNotIn("![", value)
                                 self.assertIn((page, image_index), fake_vision.figure_payloads)
                                 asset_filenames.add(asset_filename)
 
@@ -397,6 +619,7 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                             if position != selected_position
                         ]
                         self.assertEqual(fake_chat.image_payloads, [expected_payload])
+                        self.assertEqual(len(fake_chat.text_payloads), 1)
                         for payload in excluded_payloads:
                             self.assertNotIn(payload, fake_chat.image_payloads)
                 except BaseException as exc:

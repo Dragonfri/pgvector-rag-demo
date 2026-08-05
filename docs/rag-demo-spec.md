@@ -53,7 +53,9 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 - TXT와 Markdown, PDF 본문과 OCR 요소는 문장 경계에서 나누며, `RAG_CHUNK_OVERLAP_SENTENCES=1`은 다음 청크에 이전 청크의 마지막 문장을 문장 단위 overlap으로 포함한다.
 - PDF 표는 `chunk_type=table`로 저장하며, 분할된 각 청크에 표 머리글을 유지한다.
 - PDF 그림과 Vision 결과는 `chunk_type=figure` 하나로 합친다. `page`, `image_index`, `asset_filename`으로 그림 자산을 연결하고, 같은 페이지의 본문과 비일반 그림 제목, Vision 설명을 검색 문맥에 사용한다.
-- `embedding_text`는 임베딩 전용 정제 텍스트다. Markdown 이미지의 URL, `<!-- ... -->` HTML 메타데이터와 일반적인 그림 제목을 제외해 표시용 식별자가 의미 기반 검색을 왜곡하지 않게 한다.
+- `content`와 `embedding_text`는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL, `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트와 캡션, OCR/Vision 설명을 유지한다. 저장, 검색 API 출처, LLM 텍스트 문맥 경계에서 같은 정제를 반복한다.
+- 청크 크기보다 긴 한 문장은 공백 경계에서 나누며, 공백 없는 긴 토큰은 청크 크기로 제한해 나눈다. 일반 문장 청크는 직전 청크의 완전한 마지막 문장 하나만 overlap한다.
+- 표 `content`는 읽을 수 있는 Markdown을 유지하고, 표 `embedding_text`는 Markdown 파이프와 구분선이 없는 `열 이름: 값` 행 중심 일반 텍스트다.
 - 기본 임베딩 모델은 OpenAI `text-embedding-3-small`이다.
 - 임베딩 차원은 1536이며 DB의 `embedding` 열은 `vector(1536)`으로 고정되어 있다.
 - 문서 업로드 시 각 청크에 대해 임베딩 API를 순차 호출한다.
@@ -93,7 +95,7 @@ PDF 추출 텍스트는 레이아웃 정보가 제한된 상태에서 다음 규
 - 기본 검색 개수는 `RAG_TOP_K=5`이며 요청별 최대값은 20이다.
 - similarity threshold와 reranker는 없다. 관련성이 낮은 청크도 상위 결과에 포함될 수 있다.
 - LLM 문맥은 `RAG_CONTEXT_MAX_CHARS=3000`으로 자른다. 이 한도 때문에 청크 중간이 잘릴 수 있다.
-- 시스템 프롬프트는 검색된 참고 문맥을 우선 사용하고, 문맥에 없는 내용은 추측하지 말며, 답변을 한국어로 간결하게 작성하도록 지시한다.
+- 시스템 프롬프트는 검색된 참고 문맥을 우선 사용하고, 문맥에 없는 내용과 읽을 수 없는 차트의 축, 레이블, 값을 추측하지 말며, 답변을 한국어로 간결하게 작성하도록 지시한다.
 - `/rags/search`와 `/rags/chat`의 `sources`는 청크 본문과 함께 `chunk_type`, 페이지와 이미지 메타데이터, `asset_filename`을 반환한다.
 - `RAG_CHAT_ATTACH_IMAGES=true`이면 `chunk_type=figure`인 검색 결과 중 선택된 검색 그림만 LLM에 전송한다. 기본값은 OpenAI의 정확한 HTTPS 호스트에서만 전송하고, 다른 호환 서버는 `RAG_CHAT_ALLOW_CUSTOM_VISION=true`를 명시해야 한다. 선택된 검색 그림은 구성된 LLM 제공자에게 외부 전송될 수 있다.
 - 첨부할 그림 수는 `RAG_CHAT_MAX_IMAGES=3`, 긴 변은 `RAG_CHAT_MAX_IMAGE_SIDE=2048`로 제한한다. 그림 바이트는 모델 요청에서 data URL이 되므로, 검색 결과가 아닌 자산이나 원본 PDF는 전송하지 않는다.
@@ -296,21 +298,31 @@ python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
 
 별도 PowerShell에서 `http://127.0.0.1:8000/demo/rag`를 열고 문서 업로드, 검색, 채팅, Markdown 미리보기를 확인한다. 전체 컨테이너 실행은 `docker compose up -d --build`, 테스트는 `python -m unittest discover -s tests -v`, 종료는 `docker compose down`을 사용한다.
 
-실제 PostgreSQL을 검증하는 opt-in 통합 테스트는 사용 중인 8000/15432 서비스와 분리된 26432 포트, `rag-structured-integration` Compose 프로젝트에서 실행한다. 테스트는 OpenAI를 호출하지 않고 결정적인 fake embedding, fake Vision 분석기, 메시지의 이미지 바이트를 검증하는 fake chat completion을 사용하며, 생성한 DB 행과 이미지 자산을 종료 전에 삭제한다.
+실제 PostgreSQL을 검증하는 opt-in 통합 테스트는 사용 중인 8000/15432 서비스와 분리된 26432 포트, `rag-structured-integration` Compose 프로젝트, 전용 DB 사용자와 DB 이름으로 실행한다. 테스트는 migration 전 legacy 스키마 행을 만든 뒤 `002_structured_chunks.sql`을 두 번 적용해 행 보존, 기본값/null, 기존 행 검색을 검증한다. OpenAI를 호출하지 않고 결정적인 fake embedding, fake Vision 분석기, 메시지의 이미지 바이트를 검증하는 fake chat completion을 사용하며, 생성한 DB 행과 이미지 자산을 종료 전에 삭제한다.
 
 ```powershell
+$env:COMPOSE_DISABLE_ENV_FILE = "true"
+$env:RAG_INTEGRATION_PROJECT = "rag-structured-integration"
+$env:RAG_DB_HOST = "127.0.0.1"
 $env:RAG_DB_PORT = "26432"
+$env:RAG_DB_USER = "rag_structured_integration"
+$env:RAG_DB_NAME = "rag_structured_integration"
 $env:RAG_DB_PASSWORD = "rag-structured-integration-password"
 $env:RAG_RUN_INTEGRATION = "1"
-docker compose -p rag-structured-integration up -d rag-postgres
+docker compose -p $env:RAG_INTEGRATION_PROJECT up -d rag-postgres
 .\.venv\Scripts\python.exe -m unittest tests.test_rag_integration.RagPostgresqlIntegrationTest -v
-docker compose -p rag-structured-integration down -v --remove-orphans
+docker compose -p $env:RAG_INTEGRATION_PROJECT down -v --remove-orphans
 Remove-Item Env:RAG_RUN_INTEGRATION
 Remove-Item Env:RAG_DB_PASSWORD
+Remove-Item Env:RAG_DB_NAME
+Remove-Item Env:RAG_DB_USER
 Remove-Item Env:RAG_DB_PORT
+Remove-Item Env:RAG_DB_HOST
+Remove-Item Env:RAG_INTEGRATION_PROJECT
+Remove-Item Env:COMPOSE_DISABLE_ENV_FILE
 ```
 
-위 PowerShell 설정은 `RAG_RUN_INTEGRATION=1`로 opt-in 하는 것과 같다.
+`COMPOSE_DISABLE_ENV_FILE=true`로 프로젝트 `.env`를 읽지 않는다. `RAG_RUN_INTEGRATION=1`만 설정해서는 실행되지 않는다. 설정 누락, `rag-structured-integration`이 아닌 프로젝트, 전용 DB 사용자/이름 불일치, 15432 포트 사용은 DB 연결 전에 실패한다.
 
 실제 OpenAI Vision 검증은 기본 discover에서 건너뛰는 opt-in live test다. `RAG_RUN_VISION_INTEGRATION=1`을 명시한 경우에만 한 페이지·한 이미지 수준의 제한된 실제 호출을 실행한다. 이 테스트는 실제 API 비용과 네트워크 지연을 발생시키므로 사용자가 비용 발생과 외부 전송에 명시적으로 동의한 경우에만 별도로 실행한다. 자연어 문장 전체를 고정 비교하지 않고 결과 종류와 비어 있지 않은 OCR 내용만 확인한다.
 

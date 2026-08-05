@@ -31,9 +31,9 @@ Copy-Item .env.example .env
 
 ## 구조화 멀티모달 검색과 채팅
 
-PDF는 본문, 표, OCR 결과, 그림을 각각 `chunk_type`이 있는 구조화 청크로 저장합니다. 본문과 OCR은 문장 경계에서 나누고, `RAG_CHUNK_OVERLAP_SENTENCES=1`의 기본 문장 단위 overlap은 이전 청크의 마지막 한 문장입니다. 표 청크는 표의 머리글을 유지하고, 그림 청크는 같은 페이지의 주변 본문, 그림 설명, Vision 결과를 함께 사용해 검색용 `embedding_text`를 만듭니다.
+PDF는 본문, 표, OCR 결과, 그림을 각각 `chunk_type`이 있는 구조화 청크로 저장합니다. 본문과 OCR은 문장 경계에서 나누고, `RAG_CHUNK_OVERLAP_SENTENCES=1`의 기본 문장 단위 overlap은 이전 청크의 마지막 한 문장입니다. 청크 크기보다 긴 한 문장은 안전한 공백에서 나누고, 공백이 없는 긴 토큰은 청크 크기로 제한해 나눕니다. 표의 `content`는 읽을 수 있는 Markdown을 유지하지만 `embedding_text`는 구분선과 파이프가 없는 행 중심 일반 텍스트입니다. 그림 청크는 같은 페이지의 주변 본문, 그림 설명, Vision 결과를 함께 사용해 검색용 `embedding_text`를 만듭니다.
 
-`embedding_text`에서는 화면 표시용 Markdown 이미지 링크의 URL, `<!-- ... -->` 형식의 URL, HTML 메타데이터와 일반적인 그림 제목을 제거합니다. 반면 검색 API와 채팅 응답의 `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 원본 그림을 다시 찾을 수 있습니다. 구조화 청크와 `embedding_text`는 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
+저장되는 `content`와 `embedding_text`에서는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL과 `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트, 캡션, OCR/Vision 설명은 유지합니다. 같은 정제는 DB 저장, 검색 API `sources`, LLM 텍스트 문맥 경계에서 반복 적용되므로 이미지 URL이나 접근 토큰이 DB, API 출처, 텍스트 프롬프트에 포함되지 않습니다. `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 허용된 자산 경로를 별도로 구성할 수 있습니다. 구조화 청크와 `embedding_text`는 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
 
 검색된 그림을 채팅 모델에 첨부하는 기능은 다음 환경 변수로 제어합니다.
 
@@ -90,21 +90,31 @@ docker compose ps
 python -m unittest discover -s tests -v
 ```
 
-PostgreSQL을 실제로 사용하는 통합 테스트는 기본 단위 테스트와 분리되어 있다. 사용 중인 개발 DB와 8000/15432 서비스를 건드리지 않도록 26432 포트와 별도 Compose 프로젝트를 사용한다.
+PostgreSQL을 실제로 사용하는 통합 테스트는 기본 단위 테스트와 분리되어 있다. 사용 중인 개발 DB와 8000/15432 서비스를 건드리지 않도록 아래 전용 프로젝트, 26432 포트, DB 사용자와 DB 이름을 모두 명시한다.
 
 ```powershell
+$env:COMPOSE_DISABLE_ENV_FILE = "true"
+$env:RAG_INTEGRATION_PROJECT = "rag-structured-integration"
+$env:RAG_DB_HOST = "127.0.0.1"
 $env:RAG_DB_PORT = "26432"
+$env:RAG_DB_USER = "rag_structured_integration"
+$env:RAG_DB_NAME = "rag_structured_integration"
 $env:RAG_DB_PASSWORD = "rag-structured-integration-password"
 $env:RAG_RUN_INTEGRATION = "1"
-docker compose -p rag-structured-integration up -d rag-postgres
+docker compose -p $env:RAG_INTEGRATION_PROJECT up -d rag-postgres
 .\.venv\Scripts\python.exe -m unittest tests.test_rag_integration.RagPostgresqlIntegrationTest -v
-docker compose -p rag-structured-integration down -v --remove-orphans
+docker compose -p $env:RAG_INTEGRATION_PROJECT down -v --remove-orphans
 Remove-Item Env:RAG_RUN_INTEGRATION
 Remove-Item Env:RAG_DB_PASSWORD
+Remove-Item Env:RAG_DB_NAME
+Remove-Item Env:RAG_DB_USER
 Remove-Item Env:RAG_DB_PORT
+Remove-Item Env:RAG_DB_HOST
+Remove-Item Env:RAG_INTEGRATION_PROJECT
+Remove-Item Env:COMPOSE_DISABLE_ENV_FILE
 ```
 
-위 PowerShell 설정은 `RAG_RUN_INTEGRATION=1`로 opt-in 하는 것과 같다.
+`COMPOSE_DISABLE_ENV_FILE=true`는 이 격리 실행에서 프로젝트 `.env`를 읽지 않게 합니다. `RAG_RUN_INTEGRATION=1`만으로는 충분하지 않습니다. 설정이 하나라도 없거나 프로젝트/DB 식별자가 다르거나 포트가 15432이면 테스트는 DB 연결 전에 실패합니다.
 
 통합 테스트는 OpenAI에 요청하지 않는다. 임베딩은 결정적인 fake embedding으로, Vision 분석과 채팅 완료는 입력을 검증하는 fake Vision/chat으로 대체한다. 테스트가 만든 DB 행과 이미지 자산은 종료 전에 삭제한다.
 

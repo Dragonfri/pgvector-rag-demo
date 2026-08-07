@@ -6,5 +6,6 @@ __pycache__/
 .coverage
 htmlcov/
 data/rag-assets/
+docs/
 .idea/
 .vscode/

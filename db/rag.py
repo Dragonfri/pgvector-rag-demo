@@ -81,6 +81,7 @@ def insert_document(
     metadata: dict[str, Any] | None = None,
     version: int = 1,
     status: str = "completed",
+    write_guard=None,
 ) -> dict:
     document_id = document_id or str(uuid.uuid4())
     if source_id is None:
@@ -105,6 +106,7 @@ def insert_document(
     try:
         conn = get_rag_db_connection()
         cursor = conn.cursor()
+        renew_write_lease = write_guard(cursor) if write_guard is not None else None
         cursor.execute(
             """
             INSERT INTO rag_documents (
@@ -160,6 +162,8 @@ def insert_document(
                     vector_to_pgvector_literal(chunk["embedding"]),
                 ),
             )
+        if renew_write_lease is not None:
+            renew_write_lease()
         conn.commit()
         return {
             "document_id": document_id,
@@ -183,6 +187,41 @@ def insert_document(
             cursor.close()
         if conn is not None:
             conn.close()
+
+
+def get_index_chunks(document_id: str, scope_id: str) -> list[dict]:
+    """Read authoritative stored chunks for retry-safe indexing/backfill."""
+    conn = get_rag_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute('''SELECT d.id::text AS document_id,d.collection_id AS scope_id,
+                d.title AS document_title,d.source_type,d.source_id,d.metadata AS document_metadata,
+                d.version,c.chunk_index,c.content,c.embedding_text,c.chunk_type,c.page,
+                c.image_index,c.asset_filename,c.metadata AS chunk_metadata,c.embedding::text AS embedding
+                FROM rag_documents d JOIN rag_chunks c ON c.document_id=d.id
+                WHERE d.id=%s::uuid AND d.collection_id=%s AND d.status='completed'
+                ORDER BY c.chunk_index''', (document_id, scope_id))
+            rows = _rows_to_dicts(cursor, cursor.fetchall())
+        for row in rows:
+            row['embedding'] = json.loads(row['embedding'])
+            for field in ('content', 'embedding_text'):
+                if isinstance(row.get(field), str):
+                    row[field] = sanitize_rag_text(row[field])
+        return rows
+    finally:
+        conn.close()
+
+
+def index_document_ids(scope_id=None):
+    conn = get_rag_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute('''SELECT id::text,collection_id FROM rag_documents
+                WHERE status='completed' AND (%s IS NULL OR collection_id=%s)
+                ORDER BY created_at''', (scope_id, scope_id))
+            return cursor.fetchall()
+    finally:
+        conn.close()
 
 
 def list_documents(user_uuid: str | None = None) -> list[dict]:

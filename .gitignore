@@ -6,6 +6,7 @@ __pycache__/
 .coverage
 htmlcov/
 data/rag-assets/
+data/rag-jobs/
 /extracted-images/
 /docs/
 .idea/

@@ -25,8 +25,8 @@ class RagArchitectureTest(unittest.TestCase):
         source = (PROJECT_ROOT / "routers" / "rags.py").read_text(encoding="utf-8")
         server_source = (PROJECT_ROOT / "server.py").read_text(encoding="utf-8")
 
-        self.assertIn("build_existing_ingestion_pipeline", server_source)
-        self.assertIn("request.app.state.ingestion_pipeline", source)
+        self.assertNotIn("build_kordoc_loader_from_environment", server_source)
+        self.assertIn("_enqueue_document", source)
         self.assertNotIn("build_existing_ingestion_pipeline", source)
         self.assertIn("build_existing_search_pipeline", source)
         self.assertIn("build_existing_answer_pipeline", source)

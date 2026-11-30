@@ -11,6 +11,8 @@ import warnings
 
 import db.rag as rag_db
 from rag_pipeline.adapters.existing import build_existing_ingestion_pipeline
+from rag_pipeline.adapters.retrieval import PgvectorChunkRetriever
+from rag_pipeline.core.models import ChunkingOptions, IngestionRequest, SourceDocument
 from server import app
 from starlette.exceptions import StarletteDeprecationWarning
 from util.rag_assets import delete_document_assets
@@ -496,8 +498,8 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                 ),
                 patch("server.load_dotenv"),
                 patch(
-                    "server._build_kordoc_resources",
-                    return_value=(process, legacy_pipeline),
+                    "rag_pipeline.adapters.opensearch.build_opensearch_index",
+                    return_value=PgvectorChunkRetriever(),
                 ),
                 patch("util.rag_ingestion.OpenAIVisionAnalyzer", return_value=fake_vision),
                 patch(
@@ -511,19 +513,12 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
             ):
                 try:
                     with TestClient(app) as client:
-                        upload_response = client.post(
-                            "/rags/documents",
-                            data={"user_uuid": user_uuid, "title": title},
-                            files={
-                                "file": (
-                                    "integration.pdf",
-                                    _pdf_with_embedded_images(),
-                                    "application/pdf",
-                                )
-                            },
-                        )
-                        self.assertEqual(upload_response.status_code, 200, upload_response.text)
-                        document_id = upload_response.json()["document"]["document_id"]
+                        document_id = str(uuid.uuid4())
+                        legacy_pipeline.ingest(IngestionRequest(
+                            document_id, user_uuid,
+                            SourceDocument("pdf", "integration.pdf", title, "integration.pdf", "application/pdf", _pdf_with_embedded_images()),
+                            ChunkingOptions(1000, 1),
+                        ))
                         self.assertTrue((asset_root / document_id).is_dir())
                         self.assertTrue(any((asset_root / document_id).iterdir()))
                         self.assertEqual(len(fake_vision.figure_payloads), 2)

@@ -230,6 +230,9 @@ class LocalAssetRepository:
 
 
 class PgvectorDocumentRepository:
+    def __init__(self, write_guard=None):
+        self.write_guard = write_guard
+
     def insert(
         self,
         request: IngestionRequest,
@@ -262,6 +265,7 @@ class PgvectorDocumentRepository:
             metadata=metadata_to_jsonable(document.metadata),
             version=1,
             status="completed",
+            **({"write_guard": self.write_guard} if self.write_guard else {}),
         )
 
 

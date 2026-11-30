@@ -37,12 +37,13 @@ class DeploymentConfigTest(unittest.TestCase):
         self.assertIn("KORDOC_OFFLINE=1", dockerfile)
         self.assertIn("KORDOC_MODEL_CACHE", dockerfile)
 
-    def test_compose_keeps_kordoc_inside_api_without_worker_service(self):
+    def test_compose_runs_a_separate_worker_and_opensearch(self):
         compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-
+        self.assertIn("rag-worker:", compose)
+        self.assertIn("rag_pipeline.worker", compose)
+        self.assertIn("opensearchproject/opensearch:3.8.0", compose)
+        self.assertIn('profiles: ["monitoring"]', compose)
         self.assertIn("RAG_KORDOC_SCRIPT:", compose)
-        self.assertIn("KORDOC_OFFLINE:", compose)
-        self.assertNotIn("rag-worker:", compose)
 
     def test_local_only_material_is_excluded_from_container_context(self):
         dockerignore = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8")

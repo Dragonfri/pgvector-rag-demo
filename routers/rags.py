@@ -1,15 +1,19 @@
 import os
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 import uuid
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 import db.rag as rag_db
+from db.jobs import JobStore
+from rag_pipeline.jobs import JobFiles
 from entity.rag import RagChatRequest, RagSearchRequest
-from rag_pipeline.adapters.faq import FaqColumnMapping, FaqConfigurationError
+from rag_pipeline.adapters.faq import FaqColumnMapping, FaqConfigurationError, parse_faq_csv
+from rag_pipeline.adapters.opensearch import SearchUnavailable
 from rag_pipeline.adapters.kordoc import (
     KordocDocumentError,
     KordocProcessError,
@@ -69,6 +73,10 @@ def _is_psycopg_error(exc: Exception) -> bool:
 
 
 def _http_error_from_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, SearchUnavailable):
+        return HTTPException(status_code=503, detail="검색 서비스에 연결할 수 없습니다.")
     if isinstance(exc, FaqConfigurationError):
         return HTTPException(status_code=500, detail=str(exc))
     if isinstance(exc, KordocDocumentError):
@@ -220,7 +228,53 @@ async def document_asset(document_id: str, filename: str):
         raise _http_error_from_exception(exc) from exc
 
 
-@router.post("/documents")
+def _enqueue_document(user_uuid, title, filename, content_type, raw_bytes, chunk_size, sentence_overlap):
+    ChunkingOptions(chunk_size, sentence_overlap)
+    filename = filename or 'uploaded-document'
+    payload = dict(title=title, filename=filename, content_type=content_type,
+                   source_type=_source_type(filename), chunk_size=chunk_size,
+                   sentence_overlap=sentence_overlap, kind='document')
+    if _is_faq_csv(filename):
+        mapping = FaqColumnMapping.from_environment()
+        parsed = parse_faq_csv(raw_bytes, filename, title, mapping)
+        if not parsed.rows:
+            raise ValueError('등록할 FAQ 행이 없습니다.')
+        payload.update(kind='csv', faq_mapping=asdict(mapping))
+    else:
+        validate_document_source(SourceDocument(_source_type(filename), filename, title,
+                                               filename, content_type, raw_bytes))
+    job_id, document_id = str(uuid.uuid4()), str(uuid.uuid4())
+    files = JobFiles()
+    files.save(job_id, raw_bytes)
+    try:
+        JobStore().create(job_id, document_id, user_uuid, payload)
+    except Exception:
+        files.delete(job_id)
+        raise
+    return {'job_id': job_id, 'document_id': document_id, 'status': 'waiting'}
+
+
+@router.get('/jobs')
+async def jobs(user_uuid: str):
+    try:
+        return {'jobs': await run_in_threadpool(JobStore().list, user_uuid)}
+    except Exception as exc:
+        raise _http_error_from_exception(exc) from exc
+
+
+@router.get('/jobs/{job_id}')
+async def job_status(job_id: str, user_uuid: str):
+    try:
+        uuid.UUID(job_id)
+        job = await run_in_threadpool(JobStore().get, job_id, user_uuid)
+        if job is None:
+            raise HTTPException(status_code=404, detail='작업을 찾을 수 없습니다.')
+        return {'job': job}
+    except Exception as exc:
+        raise _http_error_from_exception(exc) from exc
+
+
+@router.post("/documents", status_code=202)
 async def create_document(
     request: Request,
     user_uuid: Annotated[str, Form(min_length=1)],
@@ -228,46 +282,15 @@ async def create_document(
     file: Annotated[UploadFile, File()],
 ):
     try:
-        raw_bytes = await file.read()
+        max_bytes = _get_positive_int_env('RAG_MAX_FILE_MIB', 20) * 1024 * 1024
+        raw_bytes = await file.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            raise HTTPException(status_code=413, detail='업로드 파일 크기 한도를 초과했습니다.')
         chunk_size = _get_int_env("RAG_CHUNK_SIZE", 1000)
         sentence_overlap = _get_int_env("RAG_CHUNK_OVERLAP_SENTENCES", 1)
-        if _is_faq_csv(file.filename):
-            import_result = await run_in_threadpool(
-                _import_faq_csv,
-                user_uuid,
-                title,
-                file.filename,
-                file.content_type,
-                raw_bytes,
-                chunk_size,
-                sentence_overlap,
-            )
-            return {"import": import_result}
-
-        source = SourceDocument(
-            source_type=_source_type(file.filename),
-            source_id=file.filename or "uploaded-document",
-            title=title,
-            filename=file.filename,
-            content_type=file.content_type,
-            content=raw_bytes,
-        )
-        validate_document_source(source)
-
-        document_id = str(uuid.uuid4())
-        document, processing = await run_in_threadpool(
-            _create_document,
-            request.app.state.ingestion_pipeline,
-            user_uuid,
-            title,
-            file.filename,
-            file.content_type,
-            raw_bytes,
-            document_id,
-            chunk_size,
-            sentence_overlap,
-        )
-        return {"document": document, "processing": processing}
+        job = await run_in_threadpool(_enqueue_document, user_uuid, title, file.filename,
+                                     file.content_type, raw_bytes, chunk_size, sentence_overlap)
+        return JSONResponse(status_code=202, content={'job': job})
     except Exception as exc:
         raise _http_error_from_exception(exc) from exc
 

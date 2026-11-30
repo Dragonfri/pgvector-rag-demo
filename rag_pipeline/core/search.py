@@ -24,6 +24,7 @@ class SearchPipeline:
                 request.scope_id,
                 embedding,
                 candidate_limit(request.top_k),
+                query=request.query,
             )
         )
         sources = tuple(self._processor.process(candidates, request.top_k))

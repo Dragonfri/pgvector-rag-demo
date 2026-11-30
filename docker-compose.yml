@@ -1,25 +1,43 @@
+x-rag-app: &rag-app
+  image: rag-kordoc-modular:local
+  build:
+    context: .
+  env_file:
+    - path: ${RAG_ENV_FILE:-.env}
+      required: false
+  environment: &rag-environment
+    RAG_DB_HOST: rag-postgres
+    RAG_DB_PORT: 5432
+    RAG_DB_NAME: ${RAG_DB_NAME:-rag_demo}
+    RAG_DB_USER: ${RAG_DB_USER:-rag_demo}
+    RAG_DB_PASSWORD: ${RAG_DB_PASSWORD:?RAG_DB_PASSWORD must be set and non-empty}
+    RAG_OPENSEARCH_URL: http://rag-opensearch:9200
+    RAG_KORDOC_NODE: /usr/local/bin/node
+    RAG_KORDOC_SCRIPT: /app/runtime/kordoc/node_modules/kordoc/dist/cli.js
+    RAG_KORDOC_VERSION: "4.21.23"
+    KORDOC_MODEL_CACHE: /opt/kordoc-models
+    KORDOC_OFFLINE: "1"
+    RAG_ASSET_DIR: /app/data/rag-assets
+    RAG_JOB_DIR: /app/data/rag-jobs
+  volumes:
+    - rag_assets_data:/app/data/rag-assets
+    - rag_jobs_data:/app/data/rag-jobs
+  depends_on:
+    rag-postgres:
+      condition: service_healthy
+    rag-opensearch:
+      condition: service_healthy
+
 services:
   rag-api:
-    build:
-      context: .
-    env_file:
-      - .env
-    environment:
-      RAG_DB_HOST: rag-postgres
-      RAG_DB_PORT: 5432
-      RAG_DB_PASSWORD: ${RAG_DB_PASSWORD:?RAG_DB_PASSWORD must be set and non-empty}
-      RAG_KORDOC_NODE: /usr/local/bin/node
-      RAG_KORDOC_SCRIPT: /app/runtime/kordoc/node_modules/kordoc/dist/cli.js
-      RAG_KORDOC_VERSION: "4.21.23"
-      KORDOC_MODEL_CACHE: /opt/kordoc-models
-      KORDOC_OFFLINE: "1"
+    <<: *rag-app
+    command: ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "127.0.0.1:8000:8000"
-    volumes:
-      - rag_assets_data:/app/data/rag-assets
-    depends_on:
-      rag-postgres:
-        condition: service_healthy
+
+  rag-worker:
+    <<: *rag-app
+    command: ["python", "-m", "rag_pipeline.worker"]
 
   rag-postgres:
     image: pgvector/pgvector:pg16
@@ -38,6 +56,37 @@ services:
       timeout: 5s
       retries: 10
 
+  rag-opensearch:
+    image: opensearchproject/opensearch:3.8.0
+    environment:
+      discovery.type: single-node
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "127.0.0.1:${RAG_OPENSEARCH_PORT:-19200}:9200"
+    volumes:
+      - rag_opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  rag-opensearch-dashboards:
+    profiles: ["monitoring"]
+    image: opensearchproject/opensearch-dashboards:3.8.0
+    environment:
+      OPENSEARCH_HOSTS: '["http://rag-opensearch:9200"]'
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    ports:
+      - "127.0.0.1:${RAG_OPENSEARCH_DASHBOARDS_PORT:-15601}:5601"
+    depends_on:
+      rag-opensearch:
+        condition: service_healthy
+
 volumes:
   rag_assets_data:
+  rag_jobs_data:
   rag_postgres_data:
+  rag_opensearch_data:

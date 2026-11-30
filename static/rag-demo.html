@@ -302,7 +302,7 @@
 
       const meta = document.createElement("div");
       meta.className = "muted";
-      meta.textContent = `청크=${source.chunk_index}, 유사도=${Number(source.similarity).toFixed(3)}`;
+      meta.textContent = `청크=${source.chunk_index}, 검색 순위 점수=${Number(source.similarity).toFixed(3)}`;
       item.appendChild(meta);
 
       const content = document.createElement("div");
@@ -314,9 +314,17 @@
 
     async function loadDocuments() {
       const body = await fetchJson(`/rags/documents?user_uuid=${encodeURIComponent(userUuid.value)}`);
+      const work = await fetchJson(`/rags/jobs?user_uuid=${encodeURIComponent(userUuid.value)}`);
       clearChildren(documentsEl);
 
-      if (body.documents.length === 0) {
+      for (const job of work.jobs) {
+        if (job.status === "completed") continue;
+        const row = createItem();
+        row.textContent = `${job.title || "작업"} · ${job.status} · 시도 ${job.attempts}${job.error_code ? " · " + job.error_code : ""}`;
+        documentsEl.appendChild(row);
+      }
+
+      if (body.documents.length === 0 && work.jobs.length === 0) {
         const empty = document.createElement("div");
         empty.className = "muted";
         empty.textContent = "등록된 문서가 없습니다.";
@@ -335,6 +343,19 @@
       markdownPreviewEl.textContent = body.document.converted_markdown || "저장된 변환 Markdown이 없습니다. 이 기능 추가 전에 업로드된 문서는 다시 업로드해야 합니다.";
     }
 
+    async function waitForJob(jobId, scope) {
+      // Only this upload is polled. Queue polling is performed by the server Worker.
+      const deadline = Date.now() + 30 * 60 * 1000;
+      while (Date.now() < deadline) {
+        const {job} = await fetchJson(`/rags/jobs/${encodeURIComponent(jobId)}?user_uuid=${encodeURIComponent(scope)}`);
+        if (job.status === "failed") throw new Error(`문서 처리 실패: ${job.error_code || "PROCESSING_FAILED"}`);
+        if (["completed", "partially_completed"].includes(job.status)) return job.result;
+        answerEl.textContent = `작업 ${job.status} · 시도 ${job.attempts}`;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+      throw new Error("화면의 대기 시간이 지났습니다. 작업은 서버에서 계속 처리되며 문서 목록에서 확인할 수 있습니다.");
+    }
+
     uploadForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       uploadButton.disabled = true;
@@ -343,7 +364,9 @@
 
       try {
         const formData = new FormData(uploadForm);
-        const body = await fetchJson("/rags/documents", { method: "POST", body: formData });
+        const accepted = await fetchJson("/rags/documents", { method: "POST", body: formData });
+        answerEl.textContent = `작업 접수 완료: ${accepted.job.job_id}`;
+        const body = await waitForJob(accepted.job.job_id, formData.get("user_uuid"));
         if (body.import) {
           answerEl.textContent = `FAQ 등록 완료: 성공 ${body.import.succeeded}건, 실패 ${body.import.failed}건`;
           processingSummaryEl.textContent = formatImportSummary(body.import);

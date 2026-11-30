@@ -21,7 +21,8 @@ class FakeRetriever:
         self.events = events
         self.candidates = candidates
 
-    def retrieve(self, scope_id, query_embedding, candidate_limit):
+    def retrieve(self, scope_id, query_embedding, candidate_limit, *, query=""):
+        self.query = query
         self.events.append(f"retrieve:{scope_id}:{candidate_limit}")
         return self.candidates
 
@@ -52,6 +53,7 @@ class RagCoreSearchTest(unittest.TestCase):
             SearchRequest("user-1", "question", 2)
         )
 
+        self.assertEqual(retriever.query, "question")
         self.assertEqual(
             events,
             ["embed:question", "retrieve:user-1:15", "process:2"],

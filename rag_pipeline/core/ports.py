@@ -62,6 +62,8 @@ class ChunkRetriever(Protocol):
         scope_id: str,
         query_embedding: Sequence[float],
         candidate_limit: int,
+        *,
+        query: str = "",
     ) -> Sequence[Mapping[str, object]]: ...
 
 

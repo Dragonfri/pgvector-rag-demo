@@ -1,16 +1,18 @@
 # pgvector RAG Demo
 
-Kordoc 지원 문서와 스캔 이미지를 Markdown으로 정규화하고, OpenAI Embedding과 PostgreSQL pgvector로 관련 청크를 검색한 뒤 LLM 답변을 생성하는 데모 프로젝트입니다.
+Kordoc 지원 문서와 스캔 이미지를 Markdown으로 정규화하고, OpenAI Embedding과 OpenSearch 하이브리드 검색으로 관련 청크를 찾은 뒤 LLM 답변을 생성하는 데모 프로젝트입니다.
 
 ## 기준 버전 범위
 
 `codex/kordoc-modular-baseline`은 `reusable-kordoc`의 Kordoc 통합과 공통 파이프라인 모듈화를 기준으로 분리한 버전입니다. 범용 FAQ CSV 등록은 유지하며 evaluation 도구와 SPACEIN 전용 질문 분기·서비스 연동은 포함하지 않습니다.
 
-`rag_pipeline/core`는 데이터 모델·포트와 등록·검색·답변 흐름을 정의하고, `rag_pipeline/adapters`가 Kordoc·임베딩·pgvector·자산 저장·LLM을 연결합니다. HTTP 진입점은 `routers/rags.py`, 프로세스 초기화와 종료는 `server.py`가 담당합니다.
+`rag_pipeline/core`는 데이터 모델·포트와 등록·검색·답변 흐름을 정의하고, `rag_pipeline/adapters`가 Kordoc·임베딩·PostgreSQL·OpenSearch·자산 저장·LLM을 연결합니다. HTTP 진입점은 `routers/rags.py`, 작업 실행은 `rag_pipeline/worker.py`가 담당합니다.
 
 ## 구성
 
-- FastAPI: 문서 업로드, 검색, 채팅 API와 데모 UI
+- FastAPI: 업로드 검증·작업 접수, 상태 조회, 검색·채팅 API와 데모 UI
+- Python Worker: PostgreSQL 작업 claim/lease·문서 변환·임베딩·색인, 기본 1초 idle polling
+- OpenSearch 3.8.0: BM25 키워드 검색 + Lucene HNSW 벡터 검색, RRF 순위 결합
 - PostgreSQL 16 + pgvector: 문서, 청크, 1536차원 임베딩 저장
 - OpenAI `text-embedding-3-small`: 문서와 질문 임베딩
 - OpenAI 또는 OpenAI 호환 LLM: 최종 답변 생성
@@ -19,7 +21,7 @@ Kordoc 지원 문서와 스캔 이미지를 Markdown으로 정규화하고, Open
 
 ## Kordoc 문서 변환
 
-API 프로세스는 시작할 때 protocol 2 Kordoc 워커 하나를 실행하고 모든 업로드에서 재사용한 뒤 종료 시 닫습니다. 표는 GFM으로 변환하고 반복 머리글·바닥글은 제거하며, 추출 이미지는 문서별 자산 디렉터리에 저장합니다. PDF는 먼저 일반 파싱한 뒤 품질 판정이 OCR 필요일 때 한 번 재시도하고, PNG/JPEG/WebP는 처음부터 OCR을 사용합니다.
+Python Worker 프로세스는 시작할 때 protocol 2 Kordoc 워커 하나를 실행하고 문서 작업에서 재사용한 뒤 종료 시 닫습니다. API는 Node.js 프로세스를 시작하지 않습니다. 표는 GFM으로 변환하고 반복 머리글·바닥글은 제거하며, 추출 이미지는 문서별 자산 디렉터리에 저장합니다. PDF는 먼저 일반 파싱한 뒤 품질 판정이 OCR 필요일 때 한 번 재시도하고, PNG/JPEG/WebP는 처음부터 OCR을 사용합니다.
 
 지원 확장자는 `.pdf`, `.hwp`, `.hwpx`, `.hml`, `.hwpml`, `.xls`, `.xlsx`, `.docx`, `.pptx`, `.png`, `.jpg`, `.jpeg`, `.webp`입니다. FAQ용 `.csv`는 기존 행 단위 importer로 별도 처리합니다. 업로드 시 확장자, MIME 형식, 파일 시그니처가 모두 확인되며 `.txt`와 `.md`는 Kordoc 경로에서 지원하지 않습니다.
 
@@ -53,7 +55,7 @@ Kordoc이 제공한 그림·표 캡션과 페이지 정보는 해당 요소의 �
 
 저장되는 `content`와 `embedding_text`에서는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL과 `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트, 캡션, OCR 결과는 유지합니다. 같은 정제는 DB 저장, 검색 API `sources`, LLM 텍스트 문맥 경계에서 반복 적용되므로 이미지 URL이나 접근 토큰이 DB, API 출처, 텍스트 프롬프트에 포함되지 않습니다. `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 허용된 자산 경로를 별도로 구성할 수 있습니다. 구조화 청크와 `embedding_text`는 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
 
-현재 데모는 청크 수가 적을 때도 검색 결과를 놓치지 않도록 pgvector 코사인 거리의 정확 검색을 사용합니다. `docker/postgres/init/001_rag.sql`에는 대규모 코퍼스용 IVFFlat 인덱스 정의를 주석으로 보존합니다. 나중에 활성화할 때는 실제 청크 수에 맞게 `lists`와 `probes`를 조정하고, 이미 운영 중인 DB에도 별도로 인덱스를 생성해야 합니다.
+기본 검색은 OpenSearch의 BM25와 코사인 기반 kNN 결과를 각각 최대 50개까지 가져와 RRF(k=60)로 결합합니다. 두 검색 모두 같은 사용자/컬렉션 범위 필터를 사용합니다. 반환되는 `similarity`는 호환 필드명이며 현재 값은 RRF 순위 점수이므로 코사인 유사도나 확률로 해석하면 안 됩니다. PostgreSQL에는 문서·청크·임베딩을 원본 데이터로 유지하여 실패 재시도와 재색인에 사용합니다. 이전 pgvector 정확 검색 어댑터는 호환/회귀 테스트용으로 유지합니다.
 
 검색된 그림을 채팅 모델에 첨부하는 기능은 다음 환경 변수로 제어합니다.
 
@@ -77,7 +79,7 @@ Kordoc이 제공한 그림·표 캡션과 페이지 정보는 해당 요소의 �
 | `RAG_FAQ_ANSWER_COLUMN` | `answer` | 필수 답변 열 |
 | `RAG_FAQ_TITLE_COLUMN` | 빈 값 | 선택 제목 열. 비어 있거나 셀 값이 없으면 업로드 제목을 사용합니다. |
 
-ID와 제목 열은 빈 값으로 두어도 됩니다. 질문·답변 열 이름은 비어 있거나 서로 같을 수 없으며, 선택한 ID·제목 열도 질문·답변 열과 겹칠 수 없습니다. 헤더 오류나 잘못된 인코딩은 저장 전에 파일 전체를 거부합니다. 빈 질문·답변이나 개별 임베딩·DB 오류는 행 단위 부분 실패로 기록하고, 다른 정상 행은 계속 저장합니다. 응답에는 전체 행 수, 성공·실패 수, 성공 문서 ID와 실패 행 번호·이유가 포함됩니다.
+ID와 제목 열은 빈 값으로 두어도 됩니다. 질문·답변 열 이름은 비어 있거나 서로 같을 수 없으며, 선택한 ID·제목 열도 질문·답변 열과 겹칠 수 없습니다. 헤더 오류나 잘못된 인코딩은 저장 전에 파일 전체를 거부합니다. 빈 질문·답변 등 입력 문제는 행 단위 부분 실패로 기록하고 다른 정상 행은 계속 저장합니다. 일시적인 임베딩·DB·색인 오류는 작업 단위로 재시도하며, 이미 저장된 행은 고정 문서 ID로 재사용합니다. 작업 결과에는 전체 행 수, 성공·실패 수, 성공 문서 ID와 실패 행 번호·이유가 포함됩니다.
 
 ## 로컬 Kordoc 설치
 
@@ -93,9 +95,15 @@ Pop-Location
 ## 로컬 실행
 
 ```powershell
-docker compose up -d rag-postgres
+docker compose up -d rag-postgres rag-opensearch
 .\.venv\Scripts\Activate.ps1
 python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
+```
+
+다른 터미널에서 같은 가상환경과 .env를 사용해 Worker를 실행합니다.
+
+```powershell
+python -m rag_pipeline.worker
 ```
 
 브라우저에서 `http://127.0.0.1:8000/demo/rag`를 엽니다.
@@ -107,6 +115,8 @@ python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
 ```powershell
 docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -f /docker-entrypoint-initdb.d/002_structured_chunks.sql
 docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -f /docker-entrypoint-initdb.d/003_generalized_documents.sql
+
+docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -f /docker-entrypoint-initdb.d/004_jobs.sql
 ```
 
 기본값과 다른 DB 사용자나 이름을 사용하면 명령의 `rag_demo` 값을 `.env`의 `RAG_DB_USER`, `RAG_DB_NAME` 값으로 바꿉니다. 이 migration은 열을 추가하는 DDL이지만, 실행 전 백업과 대상 확인은 운영 절차에 따라 별도로 수행해야 합니다. `003`은 기존 행의 `user_uuid`를 같은 `collection_id`로 유지하고, `source_type=legacy`, `source_id=문서 UUID`, `version=1`, `status=completed`, 빈 `metadata`로 보강합니다. migration 뒤에도 기존 문서는 다시 업로드해야 `embedding_text`, `chunk_type`, 페이지와 그림 메타데이터가 채워집니다.
@@ -119,14 +129,33 @@ docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -c "DROP INDEX 
 
 ## 전체 Docker 실행
 
-Compose는 `rag-api`와 `rag-postgres` 두 컨테이너를 실행합니다. Kordoc 워커는 API 컨테이너 안의 Node.js 자식 프로세스이며, 별도 컨테이너나 작업 테이블을 폴링하는 Python Worker가 아닙니다. OpenSearch도 사용하지 않습니다. Python 3.12와 Node.js 20.19.5를 API 이미지에 포함하고 Kordoc 4.21.23을 lockfile로 고정합니다.
+기본 서비스는 `rag-api`, `rag-worker`, `rag-postgres`, `rag-opensearch` 4개입니다. API와 Worker는 동일한 Python 3.12 + Node.js 20.19.5 + Kordoc 4.21.23 이미지를 재사용하되 서로 다른 명령으로 실행합니다. Kordoc 프로세스는 Worker에서만 실행합니다.
 
-자산은 Docker named volume `rag_assets_data`에, DB는 `rag_postgres_data`에 보관합니다. 두 볼륨은 Docker 호스트가 관리하는 저장공간이며 별도 미디어 서버가 아닙니다. 이 버전에서는 자산 볼륨을 API 컨테이너만 마운트합니다. 원본 문서와 변환된 전체 Markdown을 파일 볼륨에 함께 영구 저장하는 구성은 아닙니다.
+API와 Worker는 `rag_assets_data`(추출 이미지)와 `rag_jobs_data`(원본 업로드)를 공유합니다. DB는 `rag_postgres_data`, 검색 색인은 `rag_opensearch_data`에 보관합니다. named volume은 Docker 호스트가 관리하며 별도 미디어 서버가 아닙니다. 기존 자산/DB 볼륨 이름은 유지합니다.
 
 ```powershell
 docker compose up -d --build
 docker compose ps
 ```
+
+## 작업 접수·상태·재시도
+
+`POST /rags/documents`는 크기(기본 20MiB), 파일 형식 또는 CSV 헤더를 검증한 뒤 HTTP 202와 `job.job_id`, `document_id`, `status=waiting`을 반환합니다. 파일은 공유 볼륨에, 작업 메타데이터는 PostgreSQL에 저장하며 API 요청 중에 변환/임베딩을 실행하지 않습니다.
+
+`GET /rags/jobs?user_uuid=...`는 최근 작업 100개를, `GET /rags/jobs/{job_id}?user_uuid=...`는 해당 범위의 상태와 결과를 반환합니다. 완료 결과는 `job.result.document`/`processing` 또는 `job.result.import`에서 확인합니다. 상태는 `waiting → processing → completed / partially_completed / failed`입니다. 데모 UI도 접수 후 완료까지 상태를 조회합니다.
+
+Worker는 할 일이 없을 때 `RAG_WORKER_POLL_SECONDS=1`만큼 대기합니다. `FOR UPDATE SKIP LOCKED`로 한 작업을 한 Worker에 할당하고, 기본 120초 lease를 처리 중 갱신합니다. 만료 작업은 재접수하며 최대 3회 재시도 후 실패합니다. 문서 오류는 즉시 실패 처리하고 DB/네트워크/색인 오류는 지수 backoff로 재시도합니다. 소유권 token을 잃은 Worker의 저장·상태 갱신은 차단합니다. 처리 의미는 at-least-once이며 DB에 이미 저장된 문서와 고정 청크 ID를 재사용해 중복을 방지합니다.
+
+```powershell
+# Worker 2개로 확장 (각 프로세스에 Kordoc 하나씩)
+docker compose up -d --scale rag-worker=2
+# 선택 운영 화면
+docker compose --profile monitoring up -d rag-opensearch-dashboards
+# 기존 DB 문서를 OpenSearch에 재색인 (외부 AI 호출 없음)
+docker compose run --rm rag-worker python -m rag_pipeline.reindex
+```
+
+Dashboards는 선택 서비스이며 기본 4개에 포함되지 않습니다. 기존 DB 사용자는 먼저 `004_jobs.sql` migration을 실행하고 재색인해야 합니다. 이전 형식에 구조화 청크가 없다면 기존 문서는 다시 업로드해야 합니다. OpenSearch를 사용할 수 없으면 검색은 503으로 응답하며 자동으로 다른 검색 방식으로 전환하지 않습니다.
 
 ## 테스트
 
@@ -174,5 +203,5 @@ DB 데이터까지 제거하려는 경우에만 `docker compose down -v`를 사�
 ## 현재 제한
 
 - 사용자 인증과 권한 검증은 데모 범위에 포함하지 않습니다.
-- 원본 업로드 바이너리는 DB에 저장하지 않습니다.
-- Kordoc 변환은 업로드 요청의 threadpool에서 실행하고 프로세스 하나가 요청을 순차 처리합니다. 비동기 작업 큐나 작업 취소 기능은 없습니다.
+- 원본 업로드 바이너리는 DB에 넣지 않고 작업 파일 볼륨에 보관합니다. 완료/실패 원본을 자동 삭제하는 보관 정책은 아직 없으므로 저장 공간을 별도로 관리해야 합니다.
+- Worker 프로세스당 한 작업을 순차 처리합니다. 작업 취소·원본 자동 보관기한은 아직 지원하지 않습니다.

@@ -21,6 +21,8 @@ class PgvectorChunkRetriever:
         scope_id: str,
         query_embedding: Sequence[float],
         candidate_limit: int,
+        *,
+        query: str = "",
     ) -> tuple[Mapping[str, object], ...]:
         return tuple(
             rag_db.search_chunks(scope_id, list(query_embedding), candidate_limit)
@@ -100,9 +102,10 @@ class OpenAIAnswerGenerator:
 
 
 def build_existing_search_pipeline() -> SearchPipeline:
+    from rag_pipeline.adapters.opensearch import build_opensearch_index
     return SearchPipeline(
         OpenAIEmbedder(),
-        PgvectorChunkRetriever(),
+        build_opensearch_index(),
         ExistingResultProcessor(),
     )
 

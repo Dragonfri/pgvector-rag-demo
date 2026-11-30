@@ -71,53 +71,14 @@ class RagRouterTest(unittest.TestCase):
         )
         self.assertEqual(payload, {"filename": "faq.csv", "succeeded": 1})
 
-    def test_create_document_dispatches_csv_case_insensitively(self):
-        import_summary = {
-            "filename": "faq.csv",
-            "total_rows": 2,
-            "succeeded": 1,
-            "failed": 1,
-            "documents": [
-                {"document_id": "doc-1", "source_id": "f-1", "row_number": 2}
-            ],
-            "failures": [{"row_number": 3, "reason": "question is empty"}],
-        }
-
+    def test_create_document_enqueues_csv_case_insensitively(self):
         for filename in ("faq.csv", "FAQ.CSV"):
-            with self.subTest(filename=filename):
-                upload = UploadFile(
-                    file=BytesIO(b"question,answer"),
-                    filename=filename,
-                    headers=Headers({"content-type": "text/csv"}),
-                )
-                with patch(
-                    "routers.rags.run_in_threadpool",
-                    new_callable=AsyncMock,
-                    return_value=import_summary,
-                ) as threadpool:
-                    response = asyncio.run(
-                        rags.create_document(
-                            _request_with_pipeline(MagicMock()),
-                            "user-1",
-                            "FAQ",
-                            upload,
-                        )
-                    )
-
-                self.assertEqual(
-                    threadpool.await_args.args,
-                    (
-                        rags._import_faq_csv,
-                        "user-1",
-                        "FAQ",
-                        filename,
-                        "text/csv",
-                        b"question,answer",
-                        1000,
-                        1,
-                    ),
-                )
-                self.assertEqual(response, {"import": import_summary})
+            upload = UploadFile(file=BytesIO(b"question,answer\nq,a"),filename=filename,
+                                headers=Headers({"content-type":"text/csv"}))
+            with patch("routers.rags._enqueue_document",return_value={"job_id":"j"}) as enqueue, patch("routers.rags.run_in_threadpool",new_callable=AsyncMock,side_effect=_run_blocking_call_inline):
+                response=asyncio.run(rags.create_document(MagicMock(),"user-1","FAQ",upload))
+            self.assertEqual(response.status_code,202)
+            self.assertEqual(enqueue.call_args.args[2],filename)
 
     def test_faq_errors_map_to_configuration_or_input_status(self):
         cases = (
@@ -249,77 +210,17 @@ class RagRouterTest(unittest.TestCase):
         self.assertEqual(threadpool.await_args.args[0].__name__, "_get_document_asset_path")
         self.assertEqual(Path(response.path), asset_path)
 
-    def test_create_document_saves_pdf_assets_with_database_document_id(self):
-        document_id = "12345678-1234-5678-1234-567812345678"
-        upload = UploadFile(
-            file=BytesIO(b"%PDF-1.7"),
-            filename="paper.pdf",
-            headers=Headers({"content-type": "application/pdf"}),
-        )
-        db_result = {
-            "document_id": document_id,
-            "user_uuid": "user-1",
-            "title": "Paper",
-            "filename": "paper.pdf",
-            "content_type": "application/pdf",
-            "chunk_count": 1,
-        }
-        pipeline = MagicMock()
-        pipeline.ingest.return_value = IngestionResult(
-            db_result,
-            ProcessingReport(
-                {
-                    "ocr_candidates": 1,
-                    "ocr_succeeded": 1,
-                    "vision_candidates": 0,
-                    "vision_succeeded": 0,
-                    "skipped_small_images": 0,
-                    "skipped_duplicate_images": 0,
-                    "skipped_by_limit": 0,
-                }
-            ),
-        )
+    def test_enqueue_stores_input_and_metadata_without_running_kordoc(self):
+        with patch("routers.rags.JobFiles") as files, patch("routers.rags.JobStore") as store:
+            result=rags._enqueue_document("user-1","Paper","paper.pdf","application/pdf",b"%PDF-1.7",1000,1)
+            self.assertEqual(result["status"],"waiting")
+            files.return_value.save.assert_called_once_with(result["job_id"],b"%PDF-1.7")
+            payload=store.return_value.create.call_args.args[3]
+            self.assertEqual(payload["filename"],"paper.pdf")
+            self.assertEqual(payload["source_type"],"pdf")
+            self.assertNotIn("content",payload)
 
-        with (
-            patch(
-                "routers.rags.run_in_threadpool",
-                new_callable=AsyncMock,
-                create=True,
-                side_effect=_run_blocking_call_inline,
-            ) as threadpool,
-            patch("routers.rags.uuid.uuid4", return_value=uuid.UUID(document_id)),
-        ):
-            response = asyncio.run(
-                rags.create_document(
-                    _request_with_pipeline(pipeline),
-                    "user-1",
-                    "Paper",
-                    upload,
-                )
-            )
-
-        threadpool.assert_awaited_once()
-        self.assertEqual(threadpool.await_args.args[0].__name__, "_create_document")
-        request = pipeline.ingest.call_args.args[0]
-        self.assertEqual(request.document_id, document_id)
-        self.assertEqual(request.source.content, b"%PDF-1.7")
-        self.assertEqual(response["document"], db_result)
-        self.assertEqual(
-            response["processing"],
-            {
-                "ocr_candidates": 1,
-                "ocr_succeeded": 1,
-                "vision_candidates": 0,
-                "vision_succeeded": 0,
-                "skipped_small_images": 0,
-                "skipped_duplicate_images": 0,
-                "skipped_by_limit": 0,
-                "warning_count": 0,
-                "warnings": [],
-            },
-        )
-
-    def test_create_document_maps_pipeline_failure_to_http_error(self):
+    def test_create_document_maps_enqueue_failure_to_http_error(self):
         document_id = "12345678-1234-5678-1234-567812345678"
         upload = UploadFile(
             file=BytesIO(b"%PDF-1.7"),
@@ -337,6 +238,7 @@ class RagRouterTest(unittest.TestCase):
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
             patch("routers.rags.uuid.uuid4", return_value=uuid.UUID(document_id)),
+            patch("routers.rags._enqueue_document", side_effect=RuntimeError("db failed")) as enqueue,
         ):
             with self.assertRaises(HTTPException) as ctx:
                 asyncio.run(
@@ -349,7 +251,7 @@ class RagRouterTest(unittest.TestCase):
                 )
 
         threadpool.assert_awaited_once()
-        self.assertEqual(threadpool.await_args.args[0].__name__, "_create_document")
+        self.assertIs(threadpool.await_args.args[0], enqueue)
         self.assertEqual(ctx.exception.status_code, 500)
         self.assertEqual(ctx.exception.detail, "db failed")
 

@@ -136,7 +136,8 @@ class RagRetrievalAdaptersTest(unittest.TestCase):
 
         self.assertIsInstance(search, SearchPipeline)
         self.assertIsInstance(search._embedder, OpenAIEmbedder)
-        self.assertIsInstance(search._retriever, PgvectorChunkRetriever)
+        from rag_pipeline.adapters.opensearch import OpenSearchIndex
+        self.assertIsInstance(search._retriever, OpenSearchIndex)
         self.assertIsInstance(search._processor, ExistingResultProcessor)
         self.assertIsInstance(answer._search, SearchPipeline)
         self.assertIsInstance(answer._images, LocalRetrievedImageProvider)

@@ -8,6 +8,11 @@ services:
       RAG_DB_HOST: rag-postgres
       RAG_DB_PORT: 5432
       RAG_DB_PASSWORD: ${RAG_DB_PASSWORD:?RAG_DB_PASSWORD must be set and non-empty}
+      RAG_KORDOC_NODE: /usr/local/bin/node
+      RAG_KORDOC_SCRIPT: /app/runtime/kordoc/node_modules/kordoc/dist/cli.js
+      RAG_KORDOC_VERSION: "4.21.23"
+      KORDOC_MODEL_CACHE: /opt/kordoc-models
+      KORDOC_OFFLINE: "1"
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

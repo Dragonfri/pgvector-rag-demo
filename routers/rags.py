@@ -1,24 +1,35 @@
 import os
+from pathlib import Path
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 import db.rag as rag_db
 from entity.rag import RagChatRequest, RagSearchRequest
-from util.rag_assets import (
-    delete_document_assets,
-    get_document_asset_path,
-    save_document_assets,
+from rag_pipeline.adapters.faq import FaqColumnMapping, FaqConfigurationError
+from rag_pipeline.adapters.kordoc import (
+    KordocDocumentError,
+    KordocProcessError,
+    validate_document_source,
 )
-from util.rag_chunks import build_chunk_drafts, sanitize_rag_text
-from util.rag_embeddings import create_embedding
-from util.rag_ingestion import extract_and_enrich_document
-from util.rag_llm import _is_openai_base_url, create_chat_completion
-from util.rag_prompt import build_rag_messages, require_retrieved_chunks
-from util.rag_retrieval import deduplicate_chunks, load_retrieved_images
+from rag_pipeline.adapters.retrieval import (
+    build_existing_answer_pipeline,
+    build_existing_search_pipeline,
+)
+from rag_pipeline.core.models import (
+    AnswerOptions,
+    AnswerRequest,
+    ChunkingOptions,
+    IngestionRequest,
+    SearchRequest,
+    SourceDocument,
+)
+from rag_pipeline.importers.faq_csv import FaqCsvImporter
+from util.rag_assets import get_document_asset_path
+from util.rag_llm import _is_openai_base_url
 
 
 router = APIRouter(
@@ -58,6 +69,12 @@ def _is_psycopg_error(exc: Exception) -> bool:
 
 
 def _http_error_from_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, FaqConfigurationError):
+        return HTTPException(status_code=500, detail=str(exc))
+    if isinstance(exc, KordocDocumentError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, KordocProcessError):
+        return HTTPException(status_code=503, detail=str(exc))
     if isinstance(exc, ValueError):
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, RuntimeError):
@@ -79,7 +96,17 @@ def _get_document_asset_path(document_id: str, filename: str):
     return get_document_asset_path(document_id, filename)
 
 
+def _source_type(filename: str | None) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    return suffix.removeprefix(".") or "document"
+
+
+def _is_faq_csv(filename: str | None) -> bool:
+    return Path(filename or "").suffix.lower() == ".csv"
+
+
 def _create_document(
+    pipeline,
     user_uuid: str,
     title: str,
     filename: str | None,
@@ -89,53 +116,51 @@ def _create_document(
     chunk_size: int,
     sentence_overlap: int,
 ) -> tuple[dict, dict[str, object]]:
-    enriched = extract_and_enrich_document(
-        filename or "",
-        content_type,
-        raw_bytes,
-        asset_url_prefix=f"/rags/documents/{document_id}/assets",
-    )
-    drafts = build_chunk_drafts(
-        enriched,
-        chunk_size=chunk_size,
-        sentence_overlap=sentence_overlap,
-    )
-    if not drafts:
-        raise ValueError("저장할 청크가 없습니다.")
-
-    chunk_rows = [
-        {
-            "content": draft.content,
-            "embedding_text": draft.embedding_text,
-            "chunk_type": draft.chunk_type,
-            "page": draft.page,
-            "image_index": draft.image_index,
-            "asset_filename": draft.asset_filename,
-            "embedding": create_embedding(draft.embedding_text),
-        }
-        for draft in drafts
-    ]
-    save_document_assets(document_id, enriched.assets)
-    try:
-        document = rag_db.insert_document(
-            user_uuid=user_uuid,
+    source_id = filename or document_id
+    request = IngestionRequest(
+        document_id=document_id,
+        scope_id=user_uuid,
+        source=SourceDocument(
+            source_type=_source_type(filename),
+            source_id=source_id,
             title=title,
             filename=filename,
             content_type=content_type,
-            converted_markdown=enriched.text,
-            chunks=chunk_rows,
-            document_id=document_id,
-        )
-    except Exception:
-        delete_document_assets(document_id)
-        raise
-    return document, enriched.processing.to_dict()
+            content=raw_bytes,
+        ),
+        chunking=ChunkingOptions(chunk_size, sentence_overlap),
+    )
+    result = pipeline.ingest(request)
+    return dict(result.document), result.processing.to_dict()
+
+
+def _import_faq_csv(
+    user_uuid: str,
+    title: str,
+    filename: str | None,
+    content_type: str | None,
+    raw_bytes: bytes,
+    chunk_size: int,
+    sentence_overlap: int,
+) -> dict[str, object]:
+    mapping = FaqColumnMapping.from_environment()
+    result = FaqCsvImporter().import_csv(
+        scope_id=user_uuid,
+        upload_title=title,
+        filename=filename or "uploaded.csv",
+        content_type=content_type,
+        raw_bytes=raw_bytes,
+        mapping=mapping,
+        chunking=ChunkingOptions(chunk_size, sentence_overlap),
+    )
+    return result.to_dict()
 
 
 def _search(user_uuid: str, query: str, top_k: int) -> list[dict]:
-    query_embedding = create_embedding(query)
-    candidates = rag_db.search_chunks(user_uuid, query_embedding, _candidate_limit(top_k))
-    return deduplicate_chunks(_sanitize_retrieved_chunks(candidates), top_k)
+    result = build_existing_search_pipeline().search(
+        SearchRequest(user_uuid, query, top_k)
+    )
+    return result.to_list()
 
 
 def _chat(
@@ -147,36 +172,18 @@ def _chat(
     max_images: int,
     max_image_side: int,
 ) -> tuple[str, list[dict]]:
-    query_embedding = create_embedding(question)
-    candidates = rag_db.search_chunks(user_uuid, query_embedding, _candidate_limit(top_k))
-    chunks = deduplicate_chunks(_sanitize_retrieved_chunks(candidates), top_k)
-    require_retrieved_chunks(chunks)
-    images = ()
-    if attach_images:
-        images = load_retrieved_images(chunks, max_images=max_images, max_side=max_image_side)
-    messages = build_rag_messages(
-        question,
-        chunks,
-        max_context_chars=max_context_chars,
-        images=images,
+    result = build_existing_answer_pipeline().answer(
+        AnswerRequest(
+            SearchRequest(user_uuid, question, top_k),
+            AnswerOptions(
+                max_context_chars,
+                attach_images,
+                max_images,
+                max_image_side,
+            ),
+        )
     )
-    return create_chat_completion(messages), chunks
-
-
-def _sanitize_retrieved_chunks(chunks: list[dict]) -> list[dict]:
-    sanitized_chunks: list[dict] = []
-    for chunk in chunks:
-        sanitized = dict(chunk)
-        for field_name in ("content", "embedding_text"):
-            value = sanitized.get(field_name)
-            if isinstance(value, str):
-                sanitized[field_name] = sanitize_rag_text(value)
-        sanitized_chunks.append(sanitized)
-    return sanitized_chunks
-
-
-def _candidate_limit(top_k: int) -> int:
-    return max(15, min(50, top_k * 3))
+    return result.answer, result.to_sources()
 
 
 @router.get("/documents")
@@ -215,23 +222,50 @@ async def document_asset(document_id: str, filename: str):
 
 @router.post("/documents")
 async def create_document(
+    request: Request,
     user_uuid: Annotated[str, Form(min_length=1)],
     title: Annotated[str, Form(min_length=1)],
     file: Annotated[UploadFile, File()],
 ):
     try:
-        document_id = str(uuid.uuid4())
         raw_bytes = await file.read()
+        chunk_size = _get_int_env("RAG_CHUNK_SIZE", 1000)
+        sentence_overlap = _get_int_env("RAG_CHUNK_OVERLAP_SENTENCES", 1)
+        if _is_faq_csv(file.filename):
+            import_result = await run_in_threadpool(
+                _import_faq_csv,
+                user_uuid,
+                title,
+                file.filename,
+                file.content_type,
+                raw_bytes,
+                chunk_size,
+                sentence_overlap,
+            )
+            return {"import": import_result}
+
+        source = SourceDocument(
+            source_type=_source_type(file.filename),
+            source_id=file.filename or "uploaded-document",
+            title=title,
+            filename=file.filename,
+            content_type=file.content_type,
+            content=raw_bytes,
+        )
+        validate_document_source(source)
+
+        document_id = str(uuid.uuid4())
         document, processing = await run_in_threadpool(
             _create_document,
+            request.app.state.ingestion_pipeline,
             user_uuid,
             title,
             file.filename,
             file.content_type,
             raw_bytes,
             document_id,
-            _get_int_env("RAG_CHUNK_SIZE", 1000),
-            _get_int_env("RAG_CHUNK_OVERLAP_SENTENCES", 1),
+            chunk_size,
+            sentence_overlap,
         )
         return {"document": document, "processing": processing}
     except Exception as exc:

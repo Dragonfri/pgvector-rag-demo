@@ -7,12 +7,28 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from routers import rags
+from rag_pipeline.adapters.existing import build_existing_ingestion_pipeline
+from rag_pipeline.adapters.kordoc.runtime import build_kordoc_loader_from_environment
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def _build_kordoc_resources():
+    process, loader = build_kordoc_loader_from_environment()
+    return process, build_existing_ingestion_pipeline(loader=loader)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     load_dotenv()
-    yield
+    process, pipeline = _build_kordoc_resources()
+    app.state.kordoc_process = process
+    app.state.ingestion_pipeline = pipeline
+    try:
+        yield
+    finally:
+        process.close()
 
 
 app = FastAPI(title="pgvector RAG Demo", lifespan=lifespan)

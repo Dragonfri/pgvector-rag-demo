@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, call, patch
 import warnings
 
 import db.rag as rag_db
+from rag_pipeline.adapters.existing import build_existing_ingestion_pipeline
 from server import app
 from starlette.exceptions import StarletteDeprecationWarning
 from util.rag_assets import delete_document_assets
@@ -400,12 +401,18 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
             )
             cursor.execute(
                 """
-                INSERT INTO rag_documents (id, user_uuid, title, converted_markdown)
-                VALUES (%s::uuid, %s, %s, %s)
+                INSERT INTO rag_documents (
+                    id, user_uuid, collection_id, source_type, source_id,
+                    title, converted_markdown
+                )
+                VALUES (%s::uuid, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     document_id,
                     user_uuid,
+                    user_uuid,
+                    "legacy",
+                    document_id,
                     "Legacy integration document",
                     "Legacy searchable evidence.",
                 ),
@@ -466,6 +473,8 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
         test_error: BaseException | None = None
         fake_vision = _FakeVisionAnalyzer()
         fake_chat = _FakeChatCompletion()
+        legacy_pipeline = build_existing_ingestion_pipeline()
+        process = MagicMock()
 
         with TemporaryDirectory() as temporary_directory:
             asset_root = Path(temporary_directory) / "assets"
@@ -486,9 +495,19 @@ class RagPostgresqlIntegrationTest(unittest.TestCase):
                     clear=False,
                 ),
                 patch("server.load_dotenv"),
+                patch(
+                    "server._build_kordoc_resources",
+                    return_value=(process, legacy_pipeline),
+                ),
                 patch("util.rag_ingestion.OpenAIVisionAnalyzer", return_value=fake_vision),
-                patch("routers.rags.create_embedding", side_effect=_integration_embedding),
-                patch("routers.rags.create_chat_completion", side_effect=fake_chat.create),
+                patch(
+                    "rag_pipeline.adapters.existing.create_embedding",
+                    side_effect=_integration_embedding,
+                ),
+                patch(
+                    "rag_pipeline.adapters.retrieval.create_chat_completion",
+                    side_effect=fake_chat.create,
+                ),
             ):
                 try:
                     with TestClient(app) as client:

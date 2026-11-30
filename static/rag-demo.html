@@ -158,7 +158,7 @@
         <input id="title" name="title" required>
 
         <label for="file">문서 파일</label>
-        <input id="file" name="file" type="file" accept=".txt,.md,.pdf,text/plain,text/markdown,application/pdf" required>
+        <input id="file" name="file" type="file" accept=".pdf,.hwp,.hwpx,.hml,.hwpml,.xls,.xlsx,.docx,.pptx,.png,.jpg,.jpeg,.webp,.csv,application/pdf,image/png,image/jpeg,image/webp,text/csv" required>
 
         <button id="uploadButton" type="submit">업로드</button>
       </form>
@@ -243,13 +243,25 @@
         return "";
       }
       return [
-        `OCR ${processing.ocr_succeeded}/${processing.ocr_candidates}페이지`,
-        `이미지 분석 ${processing.vision_succeeded}/${processing.vision_candidates}개`,
-        `작은 이미지 제외 ${processing.skipped_small_images}개`,
-        `중복 이미지 제외 ${processing.skipped_duplicate_images}개`,
-        `한도 제외 ${processing.skipped_by_limit}개`,
+        `OCR 처리 ${processing.ocr_succeeded}/${processing.ocr_candidates}페이지`,
+        `추출 이미지 ${processing.assets_extracted}개`,
         `경고 ${processing.warning_count}개`,
       ].join(" · ");
+    }
+
+    function formatImportSummary(importResult) {
+      if (!importResult) {
+        return "";
+      }
+      const summary = [
+        `총 ${importResult.total_rows}건`,
+        `성공 ${importResult.succeeded}건`,
+        `실패 ${importResult.failed}건`,
+      ];
+      const failures = (importResult.failures || []).map(
+        (failure) => `${failure.row_number}행: ${failure.reason}`,
+      );
+      return summary.concat(failures).join(" · ");
     }
 
     function createItem() {
@@ -332,8 +344,13 @@
       try {
         const formData = new FormData(uploadForm);
         const body = await fetchJson("/rags/documents", { method: "POST", body: formData });
-        answerEl.textContent = `등록 완료: ${body.document.title}, 청크=${body.document.chunk_count}`;
-        processingSummaryEl.textContent = formatProcessingSummary(body.processing);
+        if (body.import) {
+          answerEl.textContent = `FAQ 등록 완료: 성공 ${body.import.succeeded}건, 실패 ${body.import.failed}건`;
+          processingSummaryEl.textContent = formatImportSummary(body.import);
+        } else {
+          answerEl.textContent = `등록 완료: ${body.document.title}, 청크=${body.document.chunk_count}`;
+          processingSummaryEl.textContent = formatProcessingSummary(body.processing);
+        }
         await loadDocuments();
       } catch (error) {
         showError(error);

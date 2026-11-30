@@ -1,3 +1,4 @@
+import json
 import unittest
 import os
 from unittest.mock import MagicMock, patch
@@ -9,6 +10,34 @@ from db.rag import (
     search_chunks,
     vector_to_pgvector_literal,
 )
+
+
+class _RecordingCursor:
+    def __init__(self):
+        self.calls = []
+
+    def execute(self, query, params):
+        self.calls.append((query, params))
+
+    def close(self):
+        pass
+
+
+class _RecordingConnection:
+    def __init__(self):
+        self.cursor_instance = _RecordingCursor()
+
+    def cursor(self):
+        return self.cursor_instance
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
 
 
 class RagDbTest(unittest.TestCase):
@@ -94,6 +123,100 @@ class RagDbTest(unittest.TestCase):
         self.assertEqual(result["document_id"], document_id)
         self.assertEqual(connection.cursor_instance.calls[0][1][0], document_id)
 
+    def test_insert_document_persists_generalized_provenance_and_metadata(self):
+        document_id = "12345678-1234-5678-1234-567812345678"
+        connection = _RecordingConnection()
+
+        with patch("db.rag.get_rag_db_connection", return_value=connection):
+            result = insert_document(
+                user_uuid="collection-1",
+                title="FAQ",
+                filename="faq.csv",
+                content_type="text/csv",
+                converted_markdown="Question: 배송은?\n\nAnswer: 내일 도착합니다.",
+                chunks=[
+                    {
+                        "content": "Question: 배송은?\nAnswer: 내일 도착합니다.",
+                        "embedding": [0.0] * 1536,
+                        "metadata": {"row_number": 2, "product_code": "P-1"},
+                    }
+                ],
+                document_id=document_id,
+                source_type="faq",
+                source_id="faq-1",
+                metadata={"category": "배송", "active": True, "note": None},
+                version=2,
+                status="completed",
+            )
+
+        document_query, document_params = connection.cursor_instance.calls[0]
+        normalized_document_query = " ".join(document_query.split())
+        self.assertIn(
+            "collection_id, source_type, source_id, title, filename, content_type, converted_markdown, metadata, version, status",
+            normalized_document_query,
+        )
+        self.assertEqual(document_params[1:5], ("collection-1", "collection-1", "faq", "faq-1"))
+        self.assertEqual(
+            json.loads(document_params[9]),
+            {"category": "배송", "active": True, "note": None},
+        )
+        self.assertIn("배송", document_params[9])
+        self.assertEqual(document_params[10:12], (2, "completed"))
+
+        chunk_query, chunk_params = connection.cursor_instance.calls[1]
+        self.assertIn("metadata", " ".join(chunk_query.split()))
+        self.assertEqual(
+            json.loads(chunk_params[9]),
+            {"row_number": 2, "product_code": "P-1"},
+        )
+        self.assertEqual(
+            {key: result[key] for key in ("collection_id", "source_type", "source_id", "version", "status")},
+            {
+                "collection_id": "collection-1",
+                "source_type": "faq",
+                "source_id": "faq-1",
+                "version": 2,
+                "status": "completed",
+            },
+        )
+
+    def test_insert_document_keeps_generalized_defaults_for_legacy_callers(self):
+        document_id = "12345678-1234-5678-1234-567812345678"
+        connection = _RecordingConnection()
+
+        with patch("db.rag.get_rag_db_connection", return_value=connection):
+            result = insert_document(
+                user_uuid="user-1",
+                title="Legacy",
+                filename=None,
+                content_type=None,
+                converted_markdown="legacy",
+                chunks=[{"content": "legacy", "embedding": [0.0] * 1536}],
+                document_id=document_id,
+            )
+
+        self.assertEqual(result["collection_id"], "user-1")
+        self.assertEqual(result["source_type"], "legacy")
+        self.assertEqual(result["source_id"], document_id)
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["status"], "completed")
+
+    def test_insert_document_rejects_explicit_empty_source_id_before_db_connection(self):
+        with patch(
+            "db.rag.get_rag_db_connection",
+            side_effect=AssertionError("db connection should not be opened"),
+        ):
+            with self.assertRaisesRegex(ValueError, "source_id"):
+                insert_document(
+                    user_uuid="user-1",
+                    title="Invalid",
+                    filename=None,
+                    content_type=None,
+                    converted_markdown="invalid",
+                    chunks=[{"content": "invalid", "embedding": [0.0] * 1536}],
+                    source_id="",
+                )
+
     def test_insert_document_stores_structured_chunk_fields(self):
         class FakeCursor:
             def __init__(self):
@@ -145,7 +268,7 @@ class RagDbTest(unittest.TestCase):
         chunk_insert_query, chunk_insert_params = connection.cursor_instance.calls[1]
         normalized_query = " ".join(chunk_insert_query.split())
         self.assertIn(
-            "content, embedding_text, chunk_type, page, image_index, asset_filename, embedding",
+            "content, embedding_text, chunk_type, page, image_index, asset_filename, metadata, embedding",
             normalized_query,
         )
         self.assertEqual(
@@ -291,6 +414,13 @@ class RagDbTest(unittest.TestCase):
         for column in ("embedding_text", "chunk_type", "page", "image_index", "asset_filename"):
             with self.subTest(column=column):
                 self.assertIn(f"c.{column}", query)
+
+        self.assertIn("d.collection_id = %s", query)
+        self.assertIn("d.status = 'completed'", query)
+        self.assertIn("d.source_type", query)
+        self.assertIn("d.source_id", query)
+        self.assertIn("d.metadata AS document_metadata", query)
+        self.assertIn("c.metadata AS chunk_metadata", query)
 
     def test_vector_to_pgvector_literal(self):
         self.assertEqual(vector_to_pgvector_literal([0.1, -2.0, 3.25]), "[0.1,-2,3.25]")

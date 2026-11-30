@@ -351,6 +351,23 @@ class RagChunksTest(unittest.TestCase):
             all(len(draft.embedding_text) <= chunk_size for draft in table_drafts)
         )
 
+    def test_table_with_empty_data_row_uses_headers_for_embedding_text(self):
+        document = EnrichedDocument(
+            text="",
+            assets=(),
+            processing=ProcessingSummary(),
+            elements=(
+                PdfElement(
+                    page=1,
+                    source_type="table",
+                    content="| Name | Value |\n| --- | --- |\n|  |  |",
+                ),
+            ),
+        )
+        drafts = build_chunk_drafts(document, chunk_size=800)
+        self.assertEqual(len(drafts), 1)
+        self.assertEqual(drafts[0].embedding_text, "Name; Value")
+
     def test_empty_figure_alt_still_emits_asset_chunk(self):
         asset = PdfAsset(
             filename="page-0002-image-001.png",

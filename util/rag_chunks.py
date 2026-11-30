@@ -540,7 +540,7 @@ def _table_embedding_text(header_row: str, rows: tuple[str, ...] | list[str]) ->
             values.append(f"{label}: {cell}")
         if values:
             embedding_rows.append("; ".join(values))
-    return "\n".join(embedding_rows)
+    return "\n".join(embedding_rows) or "; ".join(headers)
 
 
 def _markdown_table_cells(row: str) -> list[str]:

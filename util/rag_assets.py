@@ -4,7 +4,7 @@ import shutil
 import uuid
 from typing import Iterable
 
-from util.rag_pdf import PdfAsset
+from rag_pipeline.core.models import BinaryAsset
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +34,7 @@ def _validate_asset_filename(filename: str) -> str:
 
 def save_document_assets(
     document_id: str,
-    assets: Iterable[PdfAsset],
+    assets: Iterable[BinaryAsset],
     *,
     root: Path | None = None,
 ) -> list[Path]:
@@ -42,12 +42,15 @@ def save_document_assets(
     if not asset_list:
         return []
 
+    filenames = [_validate_asset_filename(asset.filename) for asset in asset_list]
+    if len(set(filenames)) != len(filenames):
+        raise ValueError("이미지 파일명이 중복되었습니다.")
+
     document_directory = _document_asset_directory(document_id, root)
     saved_paths: list[Path] = []
     try:
         document_directory.mkdir(parents=True, exist_ok=False)
-        for asset in asset_list:
-            filename = _validate_asset_filename(asset.filename)
+        for asset, filename in zip(asset_list, filenames, strict=True):
             target = document_directory / filename
             target.write_bytes(asset.content)
             saved_paths.append(target)

@@ -37,6 +37,100 @@ class _FakeClient:
 
 
 class RagLlmTest(unittest.TestCase):
+    def test_gpt_6_luna_defaults_to_medium_reasoning_without_temperature(self):
+        client = _FakeClient()
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-6-luna",
+                "LLM_TEMPERATURE": "0.2",
+            },
+            clear=True,
+        ):
+            create_chat_completion([{"role": "user", "content": "hi"}], client=client)
+
+        kwargs = client.chat.completions.kwargs
+        self.assertEqual(kwargs["reasoning_effort"], "medium")
+        self.assertNotIn("temperature", kwargs)
+
+    def test_gpt_6_luna_none_reasoning_keeps_temperature(self):
+        client = _FakeClient()
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-6-luna",
+                "LLM_REASONING_EFFORT": "none",
+                "LLM_TEMPERATURE": "0.2",
+            },
+            clear=True,
+        ):
+            create_chat_completion([{"role": "user", "content": "hi"}], client=client)
+
+        kwargs = client.chat.completions.kwargs
+        self.assertEqual(kwargs["reasoning_effort"], "none")
+        self.assertEqual(kwargs["temperature"], 0.2)
+
+    def test_gpt_5_4_defaults_to_none_reasoning_with_temperature(self):
+        client = _FakeClient()
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-5.4",
+                "LLM_TEMPERATURE": "0.3",
+            },
+            clear=True,
+        ):
+            create_chat_completion([{"role": "user", "content": "hi"}], client=client)
+
+        kwargs = client.chat.completions.kwargs
+        self.assertEqual(kwargs["reasoning_effort"], "none")
+        self.assertEqual(kwargs["temperature"], 0.3)
+
+    def test_non_none_reasoning_omits_temperature_for_gpt_5_4(self):
+        client = _FakeClient()
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-5.4",
+                "LLM_REASONING_EFFORT": "high",
+                "LLM_TEMPERATURE": "0.2",
+            },
+            clear=True,
+        ):
+            create_chat_completion([{"role": "user", "content": "hi"}], client=client)
+
+        kwargs = client.chat.completions.kwargs
+        self.assertEqual(kwargs["reasoning_effort"], "high")
+        self.assertNotIn("temperature", kwargs)
+
+    def test_per_call_model_and_reasoning_overrides_are_applied(self):
+        client = _FakeClient()
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL_NAME": "gpt-6-luna",
+                "LLM_REASONING_EFFORT": "medium",
+            },
+            clear=True,
+        ):
+            create_chat_completion(
+                [{"role": "user", "content": "hi"}],
+                client=client,
+                model_name="gpt-5.4-mini",
+                reasoning_effort="none",
+                temperature=0.0,
+            )
+
+        kwargs = client.chat.completions.kwargs
+        self.assertEqual(kwargs["model"], "gpt-5.4-mini")
+        self.assertEqual(kwargs["reasoning_effort"], "none")
+        self.assertEqual(kwargs["temperature"], 0.0)
+
     def test_create_chat_completion_hides_sdk_exception_payload(self):
         messages = build_rag_messages(
             "question",
@@ -172,6 +266,24 @@ class RagLlmTest(unittest.TestCase):
             create_chat_completion([{"role": "user", "content": "hi"}], client=client)
 
         self.assertEqual(client.chat.completions.kwargs["max_tokens"], 256)
+
+    def test_create_chat_completion_accepts_per_call_output_budget(self):
+        client = _FakeClient()
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_BASE_URL": "http://llm.local/v1",
+                "LLM_MODEL_NAME": "demo-model",
+                "LLM_MAX_TOKENS": "256",
+            },
+            clear=True,
+        ):
+            create_chat_completion(
+                [{"role": "user", "content": "hi"}],
+                client=client,
+                max_tokens=4096,
+            )
+        self.assertEqual(client.chat.completions.kwargs["max_tokens"], 4096)
 
     def test_create_chat_completion_uses_max_completion_tokens_for_openai_models(self):
         client = _FakeClient()

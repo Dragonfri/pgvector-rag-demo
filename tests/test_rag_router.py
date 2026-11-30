@@ -3,72 +3,193 @@ from io import BytesIO
 import os
 from pathlib import Path
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 from fastapi import HTTPException, UploadFile
 from starlette.datastructures import Headers
 
+from rag_pipeline.adapters.faq import FaqConfigurationError, FaqCsvFormatError
+from rag_pipeline.adapters.kordoc.errors import KordocDocumentError, KordocProcessError
+from rag_pipeline.core.models import (
+    AnswerOptions,
+    AnswerRequest,
+    AnswerResult,
+    ChunkingOptions,
+    IngestionResult,
+    ProcessingReport,
+    SearchRequest,
+    SearchResult,
+)
+from rag_pipeline.importers.faq_csv import FaqCsvNoSuccessfulRowsError
 from routers import rags
-from util import rag_llm
-from util.rag_chunks import RagChunkDraft
-from util.rag_ingestion import EnrichedDocument, ProcessingSummary
-from util.rag_pdf import PdfAsset
-from util.rag_retrieval import RagImageInput
 
 
 def _run_blocking_call_inline(function, *args, **kwargs):
     return function(*args, **kwargs)
 
 
+def _request_with_pipeline(pipeline):
+    request = MagicMock()
+    request.app.state.ingestion_pipeline = pipeline
+    return request
+
+
 class RagRouterTest(unittest.TestCase):
-    def test_create_document_embeds_embedding_text_and_passes_structured_chunk_fields(self):
-        document_id = "12345678-1234-5678-1234-567812345678"
-        enriched = EnrichedDocument(
-            text="# paper.pdf\n\nclean body",
-            assets=(),
-            processing=ProcessingSummary(),
-        )
-        drafts = (
-            RagChunkDraft("clean body", "clean body", "text"),
-            RagChunkDraft(
-                "![chart](/assets/chart.png)",
-                "chart accuracy latency",
-                "figure",
-                page=2,
-                image_index=1,
-                asset_filename="page-0002-image-001.png",
-            ),
-        )
+    def test_import_faq_csv_uses_environment_mapping_and_importer(self):
+        mapping = MagicMock()
+        result = MagicMock()
+        result.to_dict.return_value = {"filename": "faq.csv", "succeeded": 1}
+        importer = MagicMock()
+        importer.import_csv.return_value = result
 
         with (
-            patch("routers.rags.extract_and_enrich_document", return_value=enriched),
-            patch("routers.rags.build_chunk_drafts", return_value=drafts) as build_chunks,
-            patch("routers.rags.create_embedding", side_effect=[[0.0] * 1536, [1.0] * 1536]) as embedding,
-            patch("routers.rags.save_document_assets"),
-            patch("routers.rags.rag_db.insert_document", return_value={"document_id": document_id}) as insert_document,
+            patch(
+                "routers.rags.FaqColumnMapping.from_environment",
+                return_value=mapping,
+            ),
+            patch("routers.rags.FaqCsvImporter", return_value=importer),
         ):
-            rags._create_document(
+            payload = rags._import_faq_csv(
                 "user-1",
-                "Paper",
-                "paper.pdf",
-                "application/pdf",
-                b"pdf",
-                document_id,
+                "FAQ",
+                "faq.csv",
+                "text/csv",
+                b"question,answer",
                 1000,
                 1,
             )
 
-        build_chunks.assert_called_once_with(enriched, chunk_size=1000, sentence_overlap=1)
-        self.assertEqual(
-            [call.args[0] for call in embedding.call_args_list],
-            ["clean body", "chart accuracy latency"],
+        importer.import_csv.assert_called_once_with(
+            scope_id="user-1",
+            upload_title="FAQ",
+            filename="faq.csv",
+            content_type="text/csv",
+            raw_bytes=b"question,answer",
+            mapping=mapping,
+            chunking=ChunkingOptions(1000, 1),
         )
-        self.assertEqual(insert_document.call_args.kwargs["chunks"][1]["chunk_type"], "figure")
-        self.assertEqual(
-            insert_document.call_args.kwargs["chunks"][1]["asset_filename"],
-            "page-0002-image-001.png",
+        self.assertEqual(payload, {"filename": "faq.csv", "succeeded": 1})
+
+    def test_create_document_dispatches_csv_case_insensitively(self):
+        import_summary = {
+            "filename": "faq.csv",
+            "total_rows": 2,
+            "succeeded": 1,
+            "failed": 1,
+            "documents": [
+                {"document_id": "doc-1", "source_id": "f-1", "row_number": 2}
+            ],
+            "failures": [{"row_number": 3, "reason": "question is empty"}],
+        }
+
+        for filename in ("faq.csv", "FAQ.CSV"):
+            with self.subTest(filename=filename):
+                upload = UploadFile(
+                    file=BytesIO(b"question,answer"),
+                    filename=filename,
+                    headers=Headers({"content-type": "text/csv"}),
+                )
+                with patch(
+                    "routers.rags.run_in_threadpool",
+                    new_callable=AsyncMock,
+                    return_value=import_summary,
+                ) as threadpool:
+                    response = asyncio.run(
+                        rags.create_document(
+                            _request_with_pipeline(MagicMock()),
+                            "user-1",
+                            "FAQ",
+                            upload,
+                        )
+                    )
+
+                self.assertEqual(
+                    threadpool.await_args.args,
+                    (
+                        rags._import_faq_csv,
+                        "user-1",
+                        "FAQ",
+                        filename,
+                        "text/csv",
+                        b"question,answer",
+                        1000,
+                        1,
+                    ),
+                )
+                self.assertEqual(response, {"import": import_summary})
+
+    def test_faq_errors_map_to_configuration_or_input_status(self):
+        cases = (
+            (FaqConfigurationError("bad mapping"), 500),
+            (FaqCsvFormatError("bad csv"), 400),
+            (FaqCsvNoSuccessfulRowsError("no valid rows"), 400),
         )
+
+        for error, expected_status in cases:
+            with self.subTest(error=error):
+                response = rags._http_error_from_exception(error)
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(response.detail, str(error))
+
+    def test_create_document_builds_pipeline_request_and_returns_existing_shape(self):
+        document_id = "12345678-1234-5678-1234-567812345678"
+        pipeline = MagicMock()
+        pipeline.ingest.return_value = IngestionResult(
+            {"document_id": document_id, "chunk_count": 2},
+            ProcessingReport(
+                {
+                    "ocr_candidates": 0,
+                    "ocr_succeeded": 0,
+                    "vision_candidates": 0,
+                    "vision_succeeded": 0,
+                    "skipped_small_images": 0,
+                    "skipped_duplicate_images": 0,
+                    "skipped_by_limit": 0,
+                }
+            ),
+        )
+
+        document, processing = rags._create_document(
+            pipeline,
+            "user-1",
+            "Paper",
+            "paper.pdf",
+            "application/pdf",
+            b"%PDF-1.7",
+            document_id,
+            1000,
+            1,
+        )
+
+        request = pipeline.ingest.call_args.args[0]
+        self.assertEqual(request.scope_id, "user-1")
+        self.assertEqual(request.source.source_type, "pdf")
+        self.assertEqual(request.source.source_id, "paper.pdf")
+        self.assertEqual(request.source.content, b"%PDF-1.7")
+        self.assertEqual(request.chunking, ChunkingOptions(1000, 1))
+        self.assertEqual(document["document_id"], document_id)
+        self.assertEqual(processing["warning_count"], 0)
+
+    def test_create_document_maps_supported_extension_to_source_type(self):
+        pipeline = MagicMock()
+        pipeline.ingest.return_value = IngestionResult({}, ProcessingReport())
+
+        rags._create_document(
+            pipeline,
+            "user-1",
+            "Manual",
+            "manual.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            b"PK\x03\x04",
+            "12345678-1234-5678-1234-567812345678",
+            1000,
+            1,
+        )
+
+        request = pipeline.ingest.call_args.args[0]
+        self.assertEqual(request.source.source_type, "docx")
+        self.assertEqual(request.source.source_id, "manual.docx")
 
     def test_documents_dispatches_database_listing_to_threadpool(self):
         expected_documents = [{"document_id": "document-1", "title": "Paper"}]
@@ -130,21 +251,6 @@ class RagRouterTest(unittest.TestCase):
 
     def test_create_document_saves_pdf_assets_with_database_document_id(self):
         document_id = "12345678-1234-5678-1234-567812345678"
-        asset = PdfAsset(
-            filename="page-0001-image-001.png",
-            content_type="image/png",
-            content=b"png-content",
-            page=1,
-            image_index=1,
-            width=32,
-            height=24,
-        )
-        processing = ProcessingSummary(ocr_candidates=1, ocr_succeeded=1)
-        enriched = EnrichedDocument(
-            text="# paper.pdf\n\nOCR 본문",
-            assets=(asset,),
-            processing=processing,
-        )
         upload = UploadFile(
             file=BytesIO(b"%PDF-1.7"),
             filename="paper.pdf",
@@ -158,6 +264,21 @@ class RagRouterTest(unittest.TestCase):
             "content_type": "application/pdf",
             "chunk_count": 1,
         }
+        pipeline = MagicMock()
+        pipeline.ingest.return_value = IngestionResult(
+            db_result,
+            ProcessingReport(
+                {
+                    "ocr_candidates": 1,
+                    "ocr_succeeded": 1,
+                    "vision_candidates": 0,
+                    "vision_succeeded": 0,
+                    "skipped_small_images": 0,
+                    "skipped_duplicate_images": 0,
+                    "skipped_by_limit": 0,
+                }
+            ),
+        )
 
         with (
             patch(
@@ -167,32 +288,21 @@ class RagRouterTest(unittest.TestCase):
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
             patch("routers.rags.uuid.uuid4", return_value=uuid.UUID(document_id)),
-            patch(
-                "routers.rags.extract_and_enrich_document",
-                return_value=enriched,
-                create=True,
-            ) as extractor,
-            patch(
-                "routers.rags.build_chunk_drafts",
-                return_value=(RagChunkDraft("chunk", "chunk", "text"),),
-            ),
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.save_document_assets") as save_assets,
-            patch("routers.rags.rag_db.insert_document", return_value=db_result) as insert_document,
         ):
-            response = asyncio.run(rags.create_document("user-1", "Paper", upload))
+            response = asyncio.run(
+                rags.create_document(
+                    _request_with_pipeline(pipeline),
+                    "user-1",
+                    "Paper",
+                    upload,
+                )
+            )
 
-        extractor.assert_called_once_with(
-            "paper.pdf",
-            "application/pdf",
-            b"%PDF-1.7",
-            asset_url_prefix=f"/rags/documents/{document_id}/assets",
-        )
         threadpool.assert_awaited_once()
         self.assertEqual(threadpool.await_args.args[0].__name__, "_create_document")
-        save_assets.assert_called_once_with(document_id, enriched.assets)
-        self.assertEqual(insert_document.call_args.kwargs["document_id"], document_id)
-        self.assertEqual(insert_document.call_args.kwargs["converted_markdown"], enriched.text)
+        request = pipeline.ingest.call_args.args[0]
+        self.assertEqual(request.document_id, document_id)
+        self.assertEqual(request.source.content, b"%PDF-1.7")
         self.assertEqual(response["document"], db_result)
         self.assertEqual(
             response["processing"],
@@ -209,18 +319,15 @@ class RagRouterTest(unittest.TestCase):
             },
         )
 
-    def test_create_document_deletes_assets_when_database_insert_fails(self):
+    def test_create_document_maps_pipeline_failure_to_http_error(self):
         document_id = "12345678-1234-5678-1234-567812345678"
-        enriched = EnrichedDocument(
-            text="# paper.pdf\n\nPDF 본문",
-            assets=(),
-            processing=ProcessingSummary(),
-        )
         upload = UploadFile(
             file=BytesIO(b"%PDF-1.7"),
             filename="paper.pdf",
             headers=Headers({"content-type": "application/pdf"}),
         )
+        pipeline = MagicMock()
+        pipeline.ingest.side_effect = RuntimeError("db failed")
 
         with (
             patch(
@@ -230,31 +337,64 @@ class RagRouterTest(unittest.TestCase):
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
             patch("routers.rags.uuid.uuid4", return_value=uuid.UUID(document_id)),
-            patch(
-                "routers.rags.extract_and_enrich_document",
-                return_value=enriched,
-                create=True,
-            ),
-            patch(
-                "routers.rags.build_chunk_drafts",
-                return_value=(RagChunkDraft("chunk", "chunk", "text"),),
-            ),
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.save_document_assets"),
-            patch("routers.rags.delete_document_assets") as delete_assets,
-            patch("routers.rags.rag_db.insert_document", side_effect=RuntimeError("db failed")),
         ):
             with self.assertRaises(HTTPException) as ctx:
-                asyncio.run(rags.create_document("user-1", "Paper", upload))
+                asyncio.run(
+                    rags.create_document(
+                        _request_with_pipeline(pipeline),
+                        "user-1",
+                        "Paper",
+                        upload,
+                    )
+                )
 
         threadpool.assert_awaited_once()
         self.assertEqual(threadpool.await_args.args[0].__name__, "_create_document")
         self.assertEqual(ctx.exception.status_code, 500)
-        delete_assets.assert_called_once_with(document_id)
+        self.assertEqual(ctx.exception.detail, "db failed")
 
-    def test_search_dispatches_embedding_and_vector_search_to_threadpool(self):
+    def test_upload_rejects_unsupported_or_spoofed_documents_before_ingestion(self):
+        cases = (
+            ("notes.txt", "text/plain", b"notes"),
+            ("paper.pdf", "application/pdf", b"not-pdf"),
+            ("paper.pdf", "image/png", b"%PDF-1.7"),
+        )
+        for filename, content_type, content in cases:
+            with self.subTest(filename=filename, content_type=content_type):
+                pipeline = MagicMock()
+                upload = UploadFile(
+                    file=BytesIO(content),
+                    filename=filename,
+                    headers=Headers({"content-type": content_type}),
+                )
+                with self.assertRaises(HTTPException) as caught:
+                    asyncio.run(
+                        rags.create_document(
+                            _request_with_pipeline(pipeline),
+                            "user-1",
+                            "Invalid",
+                            upload,
+                        )
+                    )
+                self.assertEqual(caught.exception.status_code, 400)
+                pipeline.ingest.assert_not_called()
+
+    def test_kordoc_errors_map_to_stable_http_statuses(self):
+        cases = (
+            (KordocDocumentError("잘못된 문서", code="BAD_DOCUMENT"), 400),
+            (KordocProcessError("변환기 응답 실패"), 503),
+        )
+        for error, status in cases:
+            with self.subTest(error=error):
+                response = rags._http_error_from_exception(error)
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.detail, str(error))
+
+    def test_search_dispatches_pipeline_worker_to_threadpool(self):
         chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
         request = rags.RagSearchRequest(user_uuid="user-1", query="question", top_k=1)
+        pipeline = MagicMock()
+        pipeline.search.return_value = SearchResult(tuple(chunks))
 
         with (
             patch(
@@ -263,99 +403,39 @@ class RagRouterTest(unittest.TestCase):
                 create=True,
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
+            patch(
+                "routers.rags.build_existing_search_pipeline",
+                return_value=pipeline,
+            ),
         ):
             response = asyncio.run(rags.search(request))
 
         threadpool.assert_awaited_once()
         self.assertEqual(threadpool.await_args.args[0].__name__, "_search")
+        self.assertEqual(threadpool.await_args.args[1:], ("user-1", "question", 1))
         self.assertEqual(response, {"chunks": chunks})
 
-    def test_search_sanitizes_legacy_image_destination_before_api_response(self):
-        leaked_chunks = [
-            {
-                "chunk_id": "chunk-1",
-                "content": "![Chart](https://assets.example/chart.png?token=SECRET_TOKEN)",
-                "embedding_text": "![Chart](https://assets.example/chart.png?token=SECRET_TOKEN)",
-                "similarity": 0.91,
-            }
-        ]
-        request = rags.RagSearchRequest(user_uuid="user-1", query="question", top_k=1)
+    def test_search_worker_builds_pipeline_request_and_returns_existing_shape(self):
+        pipeline = MagicMock()
+        pipeline.search.return_value = SearchResult(({"chunk_id": "c-1"},))
 
-        with (
-            patch(
-                "routers.rags.run_in_threadpool",
-                new_callable=AsyncMock,
-                create=True,
-                side_effect=_run_blocking_call_inline,
-            ),
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=leaked_chunks),
-        ):
-            response = asyncio.run(rags.search(request))
-
-        source = response["chunks"][0]
-        self.assertEqual(source["content"], "Chart")
-        self.assertEqual(source["embedding_text"], "Chart")
-        self.assertNotIn("assets.example", repr(response))
-        self.assertNotIn("SECRET_TOKEN", repr(response))
-
-    def test_search_uses_bounded_candidate_pool_before_deduplicating(self):
-        chunks = [
-            {
-                "document_id": "doc-1",
-                "page": 2,
-                "image_index": 1,
-                "content": "same figure",
-                "similarity": 0.91,
-            },
-            {
-                "document_id": "doc-1",
-                "page": 2,
-                "image_index": 1,
-                "content": "same figure with another result",
-                "similarity": 0.83,
-            },
-            {"content": "other evidence", "similarity": 0.8},
-        ]
-
-        with (
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks) as search_chunks,
+        with patch(
+            "routers.rags.build_existing_search_pipeline",
+            return_value=pipeline,
         ):
             result = rags._search("user-1", "question", 2)
 
-        search_chunks.assert_called_once_with("user-1", [0.0] * 1536, 15)
-        self.assertEqual(result, [chunks[0], chunks[2]])
+        self.assertEqual(result, [{"chunk_id": "c-1"}])
+        self.assertEqual(
+            pipeline.search.call_args.args,
+            (SearchRequest("user-1", "question", 2),),
+        )
 
-    def test_search_candidate_pool_is_capped_at_fifty(self):
-        with (
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=[]) as search_chunks,
-        ):
-            rags._search("user-1", "question", 20)
-
-        search_chunks.assert_called_once_with("user-1", [0.0] * 1536, 50)
-
-    def test_chat_dispatches_embedding_search_and_llm_to_threadpool(self):
-        chunks = [
-            {
-                "chunk_id": "chunk-1",
-                "document_id": "doc-1",
-                "page": 2,
-                "image_index": 1,
-                "content": "matching evidence",
-            },
-            {
-                "chunk_id": "chunk-2",
-                "document_id": "doc-1",
-                "page": 2,
-                "image_index": 1,
-                "content": "duplicate matching evidence",
-            },
-        ]
+    def test_chat_dispatches_pipeline_worker_to_threadpool(self):
+        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
         request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=1)
+        pipeline = MagicMock()
+        pipeline.answer.return_value = AnswerResult("answer", tuple(chunks))
 
         with (
             patch(
@@ -364,62 +444,30 @@ class RagRouterTest(unittest.TestCase):
                 create=True,
                 side_effect=_run_blocking_call_inline,
             ) as threadpool,
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks) as search_chunks,
-            patch("routers.rags.build_rag_messages", return_value=[{"role": "user", "content": "question"}]),
-            patch("routers.rags.create_chat_completion", return_value="answer") as chat_completion,
+            patch(
+                "routers.rags.build_existing_answer_pipeline",
+                return_value=pipeline,
+            ),
         ):
             response = asyncio.run(rags.rag_chat(request))
 
         threadpool.assert_awaited_once()
         self.assertEqual(threadpool.await_args.args[0].__name__, "_chat")
-        search_chunks.assert_called_once_with("user-1", [0.0] * 1536, 15)
-        chat_completion.assert_called_once()
-        self.assertEqual(response, {"chat": "answer", "sources": chunks[:1]})
+        self.assertEqual(response, {"chat": "answer", "sources": chunks})
 
 
-    def test_chat_loads_images_from_deduplicated_chunks_when_enabled(self):
-        chunks = [
-            {
-                "chunk_id": "chunk-1",
-                "document_id": "doc-1",
-                "page": 2,
-                "image_index": 1,
-                "content": "first figure",
-                "similarity": 0.91,
-            },
-            {
-                "chunk_id": "chunk-2",
-                "document_id": "doc-1",
-                "page": 2,
-                "image_index": 1,
-                "content": "duplicate figure",
-                "similarity": 0.83,
-            },
-            {
-                "chunk_id": "chunk-3",
-                "content": "supporting text",
-                "similarity": 0.8,
-            },
-        ]
-        selected_chunks = [chunks[0], chunks[2]]
-        images = (
-            RagImageInput(
-                label="IMG1",
-                source_number=1,
-                content=b"png",
-                content_type="image/png",
-            ),
+    def test_chat_worker_builds_pipeline_request_and_returns_existing_shape(self):
+        pipeline = MagicMock()
+        pipeline.answer.return_value = AnswerResult(
+            "answer",
+            ({"chunk_id": "c-1"},),
         )
 
-        with (
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
-            patch("routers.rags.load_retrieved_images", return_value=images) as load_images,
-            patch("routers.rags.build_rag_messages", return_value=[{"role": "user", "content": "question"}]) as build_messages,
-            patch("routers.rags.create_chat_completion", return_value="answer"),
+        with patch(
+            "routers.rags.build_existing_answer_pipeline",
+            return_value=pipeline,
         ):
-            answer, sources = rags._chat(
+            result = rags._chat(
                 "user-1",
                 "question",
                 2,
@@ -429,82 +477,21 @@ class RagRouterTest(unittest.TestCase):
                 max_image_side=2048,
             )
 
-        load_images.assert_called_once_with(selected_chunks, max_images=3, max_side=2048)
-        build_messages.assert_called_once_with(
-            "question",
-            selected_chunks,
-            max_context_chars=3000,
-            images=images,
-        )
-        self.assertEqual(answer, "answer")
-        self.assertEqual(sources, selected_chunks)
-        self.assertNotIn("cG5n", repr(sources))
-
-    def test_chat_skips_image_loader_when_attachment_is_disabled(self):
-        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
-
-        with (
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
-            patch("routers.rags.load_retrieved_images") as load_images,
-            patch("routers.rags.build_rag_messages", return_value=[{"role": "user", "content": "question"}]) as build_messages,
-            patch("routers.rags.create_chat_completion", return_value="answer"),
-        ):
-            rags._chat(
-                "user-1",
-                "question",
-                1,
-                3000,
-                attach_images=False,
-                max_images=3,
-                max_image_side=2048,
-            )
-
-        load_images.assert_not_called()
-        build_messages.assert_called_once_with(
-            "question",
-            chunks,
-            max_context_chars=3000,
-            images=(),
+        self.assertEqual(result, ("answer", [{"chunk_id": "c-1"}]))
+        self.assertEqual(
+            pipeline.answer.call_args.args,
+            (
+                AnswerRequest(
+                    SearchRequest("user-1", "question", 2),
+                    AnswerOptions(3000, True, 3, 2048),
+                ),
+            ),
         )
 
-    def test_chat_keeps_text_message_when_image_loader_returns_no_images(self):
-        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
-
-        with (
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
-            patch("routers.rags.load_retrieved_images", return_value=()) as load_images,
-            patch("routers.rags.create_chat_completion", return_value="answer") as completion,
-        ):
-            rags._chat(
-                "user-1",
-                "question",
-                1,
-                3000,
-                attach_images=True,
-                max_images=3,
-                max_image_side=2048,
-            )
-
-        load_images.assert_called_once_with(chunks, max_images=3, max_side=2048)
-        self.assertIsInstance(completion.call_args.args[0][1]["content"], str)
-
-    def test_rag_chat_hides_reflected_image_data_when_llm_request_fails(self):
-        chunks = [{"chunk_id": "chunk-1", "content": "matching evidence"}]
-        image = RagImageInput(
-            label="IMG1",
-            source_number=1,
-            content=b"private image bytes",
-            content_type="image/png",
-        )
+    def test_rag_chat_maps_answer_pipeline_failure_to_http_500(self):
         request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=1)
-
-        def call_llm(messages):
-            return rag_llm.create_chat_completion(
-                messages,
-                client=_PayloadReflectingClient(),
-            )
+        pipeline = MagicMock()
+        pipeline.answer.side_effect = RuntimeError("LLM chat completion failed.")
 
         with (
             patch.dict(
@@ -521,17 +508,16 @@ class RagRouterTest(unittest.TestCase):
                 create=True,
                 side_effect=_run_blocking_call_inline,
             ),
-            patch("routers.rags.create_embedding", return_value=[0.0] * 1536),
-            patch("routers.rags.rag_db.search_chunks", return_value=chunks),
-            patch("routers.rags.load_retrieved_images", return_value=(image,)),
-            patch("routers.rags.create_chat_completion", side_effect=call_llm),
+            patch(
+                "routers.rags.build_existing_answer_pipeline",
+                return_value=pipeline,
+            ),
         ):
             with self.assertRaises(HTTPException) as ctx:
                 asyncio.run(rags.rag_chat(request))
 
         self.assertEqual(ctx.exception.status_code, 500)
         self.assertEqual(ctx.exception.detail, "LLM chat completion failed.")
-        self.assertNotIn("data:image", ctx.exception.detail)
 
     def test_rag_chat_passes_image_configuration_to_chat_worker(self):
         request = rags.RagChatRequest(user_uuid="user-1", question="question", top_k=2)
@@ -663,16 +649,6 @@ class RagRouterTest(unittest.TestCase):
                         asyncio.run(rags.rag_chat(request))
 
                 self.assertEqual(ctx.exception.status_code, 500)
-
-class _PayloadReflectingCompletions:
-    def create(self, **kwargs):
-        raise RuntimeError(repr(kwargs["messages"]))
-
-
-class _PayloadReflectingClient:
-    def __init__(self):
-        self.chat = type("Chat", (), {"completions": _PayloadReflectingCompletions()})()
-
 
 if __name__ == "__main__":
     unittest.main()

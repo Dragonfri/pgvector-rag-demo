@@ -1,0 +1,8 @@
+{
+  "name": "rag-kordoc-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "kordoc": "4.21.23"
+  }
+}

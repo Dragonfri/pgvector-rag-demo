@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from util.rag_embeddings import create_embedding, validate_embedding_dimensions
+from util.rag_embeddings import create_embedding, create_embeddings, validate_embedding_dimensions
 
 
 class FakeEmbeddings:
@@ -16,6 +16,21 @@ class FakeEmbeddings:
 class FakeClient:
     def __init__(self):
         self.embeddings = FakeEmbeddings()
+
+
+class FakeBatchEmbeddings:
+    def create(self, model, input):
+        self.model = model
+        self.input = input
+        return SimpleNamespace(data=[
+            SimpleNamespace(embedding=[float(index), 0.2, 0.3])
+            for index, _ in enumerate(input, start=1)
+        ])
+
+
+class FakeBatchClient:
+    def __init__(self):
+        self.embeddings = FakeBatchEmbeddings()
 
 
 class RagEmbeddingsTest(unittest.TestCase):
@@ -40,6 +55,13 @@ class RagEmbeddingsTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 create_embedding("hello", client=FakeClient())
         self.assertIn("OPENAI_API_KEY", str(ctx.exception))
+
+    def test_create_embeddings_sends_one_ordered_batch(self):
+        fake_client = FakeBatchClient()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key", "OPENAI_EMBEDDING_MODEL": "text-embedding-3-small", "OPENAI_EMBEDDING_DIMENSIONS": "3"}):
+            embeddings = create_embeddings(("first", "second"), client=fake_client)
+        self.assertEqual(embeddings, [[1.0, 0.2, 0.3], [2.0, 0.2, 0.3]])
+        self.assertEqual(fake_client.embeddings.input, ["first", "second"])
 
 
 if __name__ == "__main__":

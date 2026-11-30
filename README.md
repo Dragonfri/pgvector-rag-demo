@@ -1,6 +1,12 @@
 # pgvector RAG Demo
 
-PDF, Markdown, TXT 문서를 업로드하고 OpenAI Embedding과 PostgreSQL pgvector로 관련 청크를 검색한 뒤 LLM 답변을 생성하는 데모 프로젝트입니다.
+Kordoc 지원 문서와 스캔 이미지를 Markdown으로 정규화하고, OpenAI Embedding과 PostgreSQL pgvector로 관련 청크를 검색한 뒤 LLM 답변을 생성하는 데모 프로젝트입니다.
+
+## 기준 버전 범위
+
+`codex/kordoc-modular-baseline`은 `reusable-kordoc`의 Kordoc 통합과 공통 파이프라인 모듈화를 기준으로 분리한 버전입니다. 범용 FAQ CSV 등록은 유지하며 evaluation 도구와 SPACEIN 전용 질문 분기·서비스 연동은 포함하지 않습니다.
+
+`rag_pipeline/core`는 데이터 모델·포트와 등록·검색·답변 흐름을 정의하고, `rag_pipeline/adapters`가 Kordoc·임베딩·pgvector·자산 저장·LLM을 연결합니다. HTTP 진입점은 `routers/rags.py`, 프로세스 초기화와 종료는 `server.py`가 담당합니다.
 
 ## 구성
 
@@ -8,8 +14,16 @@ PDF, Markdown, TXT 문서를 업로드하고 OpenAI Embedding과 PostgreSQL pgve
 - PostgreSQL 16 + pgvector: 문서, 청크, 1536차원 임베딩 저장
 - OpenAI `text-embedding-3-small`: 문서와 질문 임베딩
 - OpenAI 또는 OpenAI 호환 LLM: 최종 답변 생성
-- PyMuPDF + pdfplumber: PDF 텍스트, 표, 이미지 추출
-- OpenAI `gpt-5.4-mini`: 선별된 스캔 페이지 OCR과 이미지 Vision 분석
+- Kordoc 4.21.23: PDF, HWP/HWPX/HWPML, XLS/XLSX, DOCX, PPTX, PNG/JPEG/WebP를 GFM Markdown과 이미지 자산으로 변환
+- Kordoc 로컬 OCR: 스캔 이미지와 텍스트 품질이 낮은 PDF를 자동 인식
+
+## Kordoc 문서 변환
+
+API 프로세스는 시작할 때 protocol 2 Kordoc 워커 하나를 실행하고 모든 업로드에서 재사용한 뒤 종료 시 닫습니다. 표는 GFM으로 변환하고 반복 머리글·바닥글은 제거하며, 추출 이미지는 문서별 자산 디렉터리에 저장합니다. PDF는 먼저 일반 파싱한 뒤 품질 판정이 OCR 필요일 때 한 번 재시도하고, PNG/JPEG/WebP는 처음부터 OCR을 사용합니다.
+
+지원 확장자는 `.pdf`, `.hwp`, `.hwpx`, `.hml`, `.hwpml`, `.xls`, `.xlsx`, `.docx`, `.pptx`, `.png`, `.jpg`, `.jpeg`, `.webp`입니다. FAQ용 `.csv`는 기존 행 단위 importer로 별도 처리합니다. 업로드 시 확장자, MIME 형식, 파일 시그니처가 모두 확인되며 `.txt`와 `.md`는 Kordoc 경로에서 지원하지 않습니다.
+
+Kordoc 실행 파일·버전·타임아웃과 페이지/Markdown/이미지 한도는 `.env.example`의 `RAG_KORDOC_*` 변수로 조정할 수 있습니다. 기본 설치 위치는 `runtime/kordoc/node_modules/kordoc`이며 Node.js 20 이상이 필요합니다.
 
 ## 준비
 
@@ -27,15 +41,17 @@ Copy-Item .env.example .env
 
 ## LLM 설정
 
-`LLM_BASE_URL`, `LLM_MODEL_NAME`, `LLM_API_KEY`, `LLM_MAX_TOKENS`, `LLM_TEMPERATURE`를 설정합니다. URL의 스킴이 `https`이고 호스트가 정확히 `api.openai.com`일 때만, 비어 있는 `LLM_API_KEY`를 `OPENAI_API_KEY`로 대체하고 `max_completion_tokens`를 사용합니다. 그 밖의 OpenAI 호환 서버는 자체 `LLM_API_KEY` 또는 초기화용 기본값 `vllm`을 사용하며 `max_tokens`를 사용합니다.
+`LLM_BASE_URL`, `LLM_MODEL_NAME`, `LLM_API_KEY`, `LLM_MAX_TOKENS`, `LLM_TEMPERATURE`, `LLM_REASONING_EFFORT`를 설정합니다. URL의 스킴이 `https`이고 호스트가 정확히 `api.openai.com`일 때만, 비어 있는 `LLM_API_KEY`를 `OPENAI_API_KEY`로 대체하고 `max_completion_tokens`를 사용합니다. 그 밖의 OpenAI 호환 서버는 자체 `LLM_API_KEY` 또는 초기화용 기본값 `vllm`을 사용하며 `max_tokens`를 사용합니다.
+
+`gpt-6-luna`는 reasoning effort 기본값을 `medium`, `gpt-5.4`와 `gpt-5.4-mini`는 `none`으로 기록합니다. `LLM_REASONING_EFFORT=none`일 때만 `temperature`를 요청에 포함하고, `low` 이상에서는 호환 오류를 피하기 위해 생략합니다. 모델 비교 시 추론 강도까지 같은 조건으로 맞추려면 두 모델 모두 `LLM_REASONING_EFFORT=none`을 명시하세요.
 
 ## 구조화 멀티모달 검색과 채팅
 
-PDF는 본문, 표, OCR 결과, 그림을 각각 `chunk_type`이 있는 구조화 청크로 저장합니다. 본문과 OCR은 문장 경계에서 나누고, `RAG_CHUNK_OVERLAP_SENTENCES=1`의 기본 문장 단위 overlap은 이전 청크의 마지막 한 문장입니다. 청크 크기보다 긴 한 문장은 안전한 공백에서 나누고, 공백이 없는 긴 토큰은 청크 크기로 제한해 나눕니다. 표의 `content`는 읽을 수 있는 Markdown을 유지하지만 `embedding_text`는 구분선과 파이프가 없는 행 중심 일반 텍스트입니다. 그림 청크는 같은 페이지의 주변 본문, 그림 설명, Vision 결과를 함께 사용해 검색용 `embedding_text`를 만듭니다.
+Kordoc이 반환한 문단, GFM 표, 그림을 `chunk_type`이 있는 구조화 청크로 저장합니다. 일반 텍스트와 OCR 결과는 문장 경계에서 나누고, `RAG_CHUNK_OVERLAP_SENTENCES=1`의 기본 문장 단위 overlap은 이전 청크의 마지막 한 문장입니다. 청크 크기보다 긴 한 문장은 안전한 공백에서 나누고, 공백이 없는 긴 토큰은 청크 크기로 제한해 나눕니다. 표의 `content`는 읽을 수 있는 Markdown을 유지하지만 `embedding_text`는 구분선과 파이프가 없는 행 중심 일반 텍스트입니다. 그림 청크의 `embedding_text`에는 Kordoc이 추출한 캡션이나 파일명과 같은 페이지의 주변 문맥을 사용합니다.
 
-이미지와 표의 CAPTION은 Tagged PDF의 명시적 `Caption` 연결을 먼저 사용하고, 연결이 없으면 객체 위·아래의 가까운 텍스트를 좌표로 보수적으로 매칭합니다. 후보가 없거나 모호하면 기존 페이지·이미지/표 순번을 사용합니다. 실제 CAPTION은 이미지의 Vision 설명보다 앞에 저장하며, 분할된 모든 표 청크에도 반복합니다. 기본 RAG 프롬프트는 문서 CAPTION과 AI 이미지 분석이 충돌할 때 CAPTION을 우선합니다.
+Kordoc이 제공한 그림·표 캡션과 페이지 정보는 해당 요소의 메타데이터로 보존합니다. 그림은 SHA-256으로 중복을 제거하므로 반복 머리글·바닥글에 포함된 같은 로고가 페이지마다 별도 자산으로 쌓이지 않습니다. 별도의 업로드 단계 Vision 분석은 수행하지 않으며, 캡션이 없을 때는 안전한 그림 순번과 파일명을 사용합니다.
 
-저장되는 `content`와 `embedding_text`에서는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL과 `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트, 캡션, OCR/Vision 설명은 유지합니다. 같은 정제는 DB 저장, 검색 API `sources`, LLM 텍스트 문맥 경계에서 반복 적용되므로 이미지 URL이나 접근 토큰이 DB, API 출처, 텍스트 프롬프트에 포함되지 않습니다. `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 허용된 자산 경로를 별도로 구성할 수 있습니다. 구조화 청크, `embedding_text`, CAPTION 연결은 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
+저장되는 `content`와 `embedding_text`에서는 Markdown 이미지 목적지, 참조 정의, 내부 자산 URL과 `<!-- ... -->` HTML 메타데이터를 제거하고 의미 있는 대체 텍스트, 캡션, OCR 결과는 유지합니다. 같은 정제는 DB 저장, 검색 API `sources`, LLM 텍스트 문맥 경계에서 반복 적용되므로 이미지 URL이나 접근 토큰이 DB, API 출처, 텍스트 프롬프트에 포함되지 않습니다. `sources`는 `chunk_type`, 페이지, 이미지 순번, `asset_filename`을 유지하므로 UI가 허용된 자산 경로를 별도로 구성할 수 있습니다. 구조화 청크와 `embedding_text`는 새 업로드부터 생성됩니다. 이전 형식으로 저장한 기존 문서는 다시 업로드해야 새 검색 동작을 사용합니다.
 
 현재 데모는 청크 수가 적을 때도 검색 결과를 놓치지 않도록 pgvector 코사인 거리의 정확 검색을 사용합니다. `docker/postgres/init/001_rag.sql`에는 대규모 코퍼스용 IVFFlat 인덱스 정의를 주석으로 보존합니다. 나중에 활성화할 때는 실제 청크 수에 맞게 `lists`와 `probes`를 조정하고, 이미 운영 중인 DB에도 별도로 인덱스를 생성해야 합니다.
 
@@ -48,17 +64,31 @@ PDF는 본문, 표, OCR 결과, 그림을 각각 `chunk_type`이 있는 구조�
 | `RAG_CHAT_MAX_IMAGE_SIDE` | `2048` | 첨부 전에 축소하는 최대 긴 변(px) |
 | `RAG_CHAT_ALLOW_CUSTOM_VISION` | `false` | OpenAI가 아닌 호환 LLM에 그림 전송을 명시적으로 허용 |
 
-기본 구성에서는 OpenAI의 정확한 HTTPS 호스트에만 그림을 보냅니다. 허용된 경우에도 선택된 검색 그림만 LLM에 전송하며, 검색되지 않은 자산이나 원본 PDF 전체를 전송하지 않습니다. 선택된 검색 그림은 구성된 LLM 제공자에게 외부 전송될 수 있습니다. 그림은 모델 요청의 data URL로 전달되므로, 민감한 문서의 외부 전송 정책과 모델 제공자의 데이터 처리 조건을 먼저 확인해야 합니다.
+기본 구성에서는 OpenAI의 정확한 HTTPS 호스트에만 그림을 보냅니다. 허용된 경우에도 선택된 검색 그림만 LLM에 전송하며, 검색되지 않은 자산이나 원본 문서 전체를 전송하지 않습니다. 선택된 검색 그림은 구성된 LLM 제공자에게 외부 전송될 수 있습니다. 그림은 모델 요청의 data URL로 전달되므로, 민감한 문서의 외부 전송 정책과 모델 제공자의 데이터 처리 조건을 먼저 확인해야 합니다.
 
-## PDF OCR 및 Vision 설정
+## FAQ CSV 등록
 
-PDF는 먼저 로컬에서 텍스트, 표, 내장 이미지를 추출합니다. 정규화된 페이지 텍스트가 기본 `80자 미만`인 페이지를 OCR 후보로 자동 선별해 `150` DPI PNG로 렌더링하고, 앞에서부터 최대 `30`페이지만 처리합니다. 내장 이미지는 짧은 변 `100`px와 면적 `40000`px² 기준으로 작은 이미지를 제외하고, SHA-256이 같은 중복 이미지를 제외한 뒤 앞에서부터 최대 `40`개를 Vision으로 분석합니다. 전송할 이미지의 긴 변은 최대 `2048`px로 줄입니다.
+기존 문서 업로드 API에 `.csv` 파일을 전달하면 FAQ 행 단위로 등록합니다. CSV는 UTF-8 또는 UTF-8 BOM 형식이어야 하며, 인용부호 안의 쉼표와 줄바꿈을 지원합니다. 열 매핑은 업로드 요청마다 받지 않고 다음 환경변수로 고정합니다.
 
-각 페이지에서 정규화된 텍스트가 80자 이상이고 크기·중복·개수 필터를 통과해 선별된 이미지가 없는 텍스트 전용 PDF는 OCR 또는 Vision API를 호출하지 않습니다. 이 조건은 OCR/Vision 추가 호출에만 해당하며, 저장할 청크의 OpenAI 임베딩 호출은 기존과 같이 실행됩니다. 반대로 저텍스트 OCR 후보나 선별된 이미지가 있으면 `gpt-5.4-mini` 호출이 순차 실행되므로 대상 수에 따라 API 비용과 업로드 지연이 증가합니다.
+| 변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `RAG_FAQ_ID_COLUMN` | 빈 값 | 원본 FAQ ID 열. 비어 있으면 질문과 답변의 SHA-256 해시를 사용합니다. |
+| `RAG_FAQ_QUESTION_COLUMN` | `question` | 필수 질문 열 |
+| `RAG_FAQ_ANSWER_COLUMN` | `answer` | 필수 답변 열 |
+| `RAG_FAQ_TITLE_COLUMN` | 빈 값 | 선택 제목 열. 비어 있거나 셀 값이 없으면 업로드 제목을 사용합니다. |
 
-OCR과 Vision은 독립적으로 끌 수 있습니다. `RAG_OCR_ENABLED=false`는 저텍스트 페이지 렌더링과 OCR 호출을 비활성화하고, `RAG_VISION_ENABLED=false`는 이미지 선별과 Vision 호출을 비활성화합니다. 작은 이미지와 중복 이미지는 기능이 활성화되어도 호출 대상에서 제외됩니다.
+ID와 제목 열은 빈 값으로 두어도 됩니다. 질문·답변 열 이름은 비어 있거나 서로 같을 수 없으며, 선택한 ID·제목 열도 질문·답변 열과 겹칠 수 없습니다. 헤더 오류나 잘못된 인코딩은 저장 전에 파일 전체를 거부합니다. 빈 질문·답변이나 개별 임베딩·DB 오류는 행 단위 부분 실패로 기록하고, 다른 정상 행은 계속 저장합니다. 응답에는 전체 행 수, 성공·실패 수, 성공 문서 ID와 실패 행 번호·이유가 포함됩니다.
 
-개별 OCR 또는 Vision 호출 실패와 처리 한도 초과는 부분 성공으로 처리합니다. 성공한 보강 결과와 문서는 계속 저장되며, UI에는 OCR·이미지 성공 수, 제외 수, 경고 수가 요약됩니다. 인증·권한 또는 클라이언트 구성처럼 이후 호출도 실패할 `fatal` 오류는 현재 문서의 남은 원격 분석을 중단하지만, 로컬 추출과 이후 저장이 가능하면 업로드 자체는 부분 성공으로 끝납니다.
+## 로컬 Kordoc 설치
+
+Python 가상환경 외에 Node.js 20 이상이 필요합니다. 로컬 실행 전에 다음을 실행합니다. 첫 모델 준비에는 네트워크와 디스크 공간이 필요합니다. Docker 빌드에서는 같은 의존성과 OCR 모델 준비를 이미지 안에서 수행합니다.
+
+```powershell
+Push-Location runtime/kordoc
+npm ci --omit=dev
+node node_modules/kordoc/dist/cli.js check-ocr-models
+Pop-Location
+```
 
 ## 로컬 실행
 
@@ -76,9 +106,10 @@ python -m uvicorn server:app --reload --host 127.0.0.1 --port 8000
 
 ```powershell
 docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -f /docker-entrypoint-initdb.d/002_structured_chunks.sql
+docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -f /docker-entrypoint-initdb.d/003_generalized_documents.sql
 ```
 
-기본값과 다른 DB 사용자나 이름을 사용하면 명령의 `rag_demo` 값을 `.env`의 `RAG_DB_USER`, `RAG_DB_NAME` 값으로 바꿉니다. 이 migration은 열을 추가하는 DDL이지만, 실행 전 백업과 대상 확인은 운영 절차에 따라 별도로 수행해야 합니다. migration 뒤에도 기존 문서는 다시 업로드해야 `embedding_text`, `chunk_type`, 페이지와 그림 메타데이터가 채워집니다.
+기본값과 다른 DB 사용자나 이름을 사용하면 명령의 `rag_demo` 값을 `.env`의 `RAG_DB_USER`, `RAG_DB_NAME` 값으로 바꿉니다. 이 migration은 열을 추가하는 DDL이지만, 실행 전 백업과 대상 확인은 운영 절차에 따라 별도로 수행해야 합니다. `003`은 기존 행의 `user_uuid`를 같은 `collection_id`로 유지하고, `source_type=legacy`, `source_id=문서 UUID`, `version=1`, `status=completed`, 빈 `metadata`로 보강합니다. migration 뒤에도 기존 문서는 다시 업로드해야 `embedding_text`, `chunk_type`, 페이지와 그림 메타데이터가 채워집니다.
 
 기존 DB에 소규모 데이터에 맞지 않는 IVFFlat 인덱스가 이미 생성되어 있다면 다음 명령으로 검색용 보조 인덱스만 한 번 제거합니다. 문서, 청크와 임베딩 행은 삭제되지 않습니다.
 
@@ -87,6 +118,10 @@ docker compose exec -T rag-postgres psql -U rag_demo -d rag_demo -c "DROP INDEX 
 ```
 
 ## 전체 Docker 실행
+
+Compose는 `rag-api`와 `rag-postgres` 두 컨테이너를 실행합니다. Kordoc 워커는 API 컨테이너 안의 Node.js 자식 프로세스이며, 별도 컨테이너나 작업 테이블을 폴링하는 Python Worker가 아닙니다. OpenSearch도 사용하지 않습니다. Python 3.12와 Node.js 20.19.5를 API 이미지에 포함하고 Kordoc 4.21.23을 lockfile로 고정합니다.
+
+자산은 Docker named volume `rag_assets_data`에, DB는 `rag_postgres_data`에 보관합니다. 두 볼륨은 Docker 호스트가 관리하는 저장공간이며 별도 미디어 서버가 아닙니다. 이 버전에서는 자산 볼륨을 API 컨테이너만 마운트합니다. 원본 문서와 변환된 전체 Markdown을 파일 볼륨에 함께 영구 저장하는 구성은 아닙니다.
 
 ```powershell
 docker compose up -d --build
@@ -126,15 +161,7 @@ Remove-Item Env:COMPOSE_DISABLE_ENV_FILE
 
 `COMPOSE_DISABLE_ENV_FILE=true`는 이 격리 실행에서 프로젝트 `.env`를 읽지 않게 합니다. `RAG_RUN_INTEGRATION=1`만으로는 충분하지 않습니다. 설정이 하나라도 없거나 프로젝트/DB 식별자가 다르거나 포트가 15432이면 테스트는 DB 연결 전에 실패합니다.
 
-통합 테스트는 OpenAI에 요청하지 않는다. 임베딩은 결정적인 fake embedding으로, Vision 분석과 채팅 완료는 입력을 검증하는 fake Vision/chat으로 대체한다. 테스트가 만든 DB 행과 이미지 자산은 종료 전에 삭제한다.
-
-실제 OpenAI Vision 테스트는 기본 테스트 실행에서 건너뛰며 `RAG_RUN_VISION_INTEGRATION=1`을 명시한 경우에만 실행합니다. 이 opt-in live test는 실제 API를 한 번 호출해 소액의 비용과 네트워크 지연이 발생하므로 사용자가 비용 발생에 동의한 경우에만 별도로 실행합니다.
-
-```powershell
-$env:RAG_RUN_VISION_INTEGRATION = "1"
-python -m unittest tests.test_rag_vision_live -v
-Remove-Item Env:RAG_RUN_VISION_INTEGRATION
-```
+통합 테스트는 OpenAI에 요청하지 않습니다. 임베딩과 채팅 완료는 입력을 검증하는 결정적 fake 구현으로 대체하며, 테스트가 만든 DB 행과 이미지 자산은 종료 전에 삭제합니다.
 
 ## 종료
 
@@ -147,5 +174,5 @@ DB 데이터까지 제거하려는 경우에만 `docker compose down -v`를 사�
 ## 현재 제한
 
 - 사용자 인증과 권한 검증은 데모 범위에 포함하지 않습니다.
-- 원본 PDF 바이너리는 DB에 저장하지 않습니다.
-- OCR과 Vision은 업로드 요청의 threadpool 안에서 순차 실행하며, 비동기 작업 큐나 작업 취소 기능은 없습니다.
+- 원본 업로드 바이너리는 DB에 저장하지 않습니다.
+- Kordoc 변환은 업로드 요청의 threadpool에서 실행하고 프로세스 하나가 요청을 순차 처리합니다. 비동기 작업 큐나 작업 취소 기능은 없습니다.

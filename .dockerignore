@@ -8,3 +8,9 @@ data/
 .idea/
 .vscode/
 .superpowers/
+docs/
+**/src/test/
+extracted-images/
+tests/
+
+**/node_modules/
